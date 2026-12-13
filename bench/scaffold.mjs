@@ -226,7 +226,10 @@ write("src/Services/Container.cs", `namespace Services;
 
 public static class Container
 {
-    private static readonly System.Collections.Generic.Dictionary<string, object> Registrations = new();
+    // Concurrent: test classes run in parallel and every one calls Register().
+    // A plain Dictionary made runs fail at random ("operations that change
+    // non-concurrent collections must have exclusive access").
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, object> Registrations = new();
 
     /// Convention-based registration: bind every *Svc type that implements
     /// IResolvable. The implementation is discovered at runtime by reflection —

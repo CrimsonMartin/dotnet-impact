@@ -23,7 +23,10 @@
 //                    runAffected -> digest re-baseline (the save loop)
 //
 // "ready_ms" = everything up to and including startup_changes: the time until
-// the tree is final and the extension is idle. Runs N sessions; the first one
+// the tree is final and the extension is idle. Each session also records how
+// many processes it started ("spawns": dotnet / git / other, for the ready
+// phases, the warm-up and each save): counts stay comparable on a busy
+// machine where milliseconds do not. smoke.mjs asserts on them. Runs N sessions; the first one
 // may still be paying for whatever the previous bench left behind, so the
 // reported number is the median of sessions 2..N.
 //
@@ -61,11 +64,13 @@
 //   node bench/bench.mjs --root /tmp/fixture --runs 1 --edits 1   # warm the caches
 //   node bench/startup.mjs --root /tmp/fixture --label baseline --runs 4 --out /tmp/startup.json
 //   node bench/startup.mjs --root /tmp/fixture --scenario edit-test --no-saves --startup-run --runs 4
-import { execFileSync } from "node:child_process";
+import { execFileSync, execSync } from "node:child_process";
 import { performance } from "node:perf_hooks";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+// Must load before anything from out/: wraps child_process to count spawns.
+import { spawnLog, spawnsSince, countSpawns, describeSpawns } from "./spawns.mjs";
 
 const argv = process.argv.slice(2);
 const get = (name, dflt) => {
@@ -287,6 +292,8 @@ for (let n = 1; n <= runs; n++) {
   const rec = { session: n };
   const logs = [];
   const log = (m) => logs.push(m);
+  rec.spawns = {};
+  const spawnMark = spawnLog.length;
   let runner;
   let hot;
   await mutate(n);
@@ -331,6 +338,9 @@ for (let n = 1; n <= runs; n++) {
     rec.changed_while_closed = changes.value.length;
     rec.ready_ms =
       rec.ctor + rec.hot_init + rec.tree_cache + rec.prepare + rec.discoverAll + rec.tree_final + rec.buildMap + rec.startup_changes;
+    const readySpawns = spawnsSince(spawnMark);
+    rec.spawns.ready = countSpawns(readySpawns);
+    rec.ready_dotnet_spawns = describeSpawns(readySpawns.filter((e) => e.kind === "dotnet"));
 
     if (startupRun && changes.value.length > 0) {
       // extension.ts runStartupChanges -> executeRun(changed files).
@@ -365,14 +375,17 @@ for (let n = 1; n <= runs; n++) {
     }
 
     if (typeof runner.warmStart === "function") {
+      const warmMark = spawnLog.length;
       const warm = await timed(() => runner.warmStart());
       rec.warm = warm.ms;
       rec.warm_result = warm.value;
+      rec.spawns.warm = countSpawns(spawnsSince(warmMark));
     }
 
     if (!noSaves) {
       const save = async () => {
         const mark = logs.length;
+        const spawned = spawnLog.length;
         setLiteral(++literal);
         const t = await timed(async () => {
           await runner.prepare();
@@ -382,16 +395,27 @@ for (let n = 1; n <= runs; n++) {
           return res;
         });
         const line = logs.slice(mark).find((m) => m.startsWith("timing:")) ?? "";
-        return { ms: t.ms, ok: t.value.ok, tests: t.value.outcomes.length, timing: line };
+        return {
+          ms: t.ms,
+          ok: t.value.ok,
+          tests: t.value.outcomes.length,
+          timing: line,
+          fastpath: logs.slice(mark).some((m) => m.includes("fastpath=hit")),
+          spawns: countSpawns(spawnsSince(spawned)),
+        };
       };
       const s1 = await save();
       rec.save_1 = s1.ms;
       rec.save_1_timing = s1.timing;
       rec.save_1_ok = s1.ok;
+      rec.save_1_fastpath = s1.fastpath;
+      rec.spawns.save_1 = s1.spawns;
       const s2 = await save();
       rec.save_2 = s2.ms;
       rec.save_2_timing = s2.timing;
       rec.save_2_ok = s2.ok;
+      rec.save_2_fastpath = s2.fastpath;
+      rec.spawns.save_2 = s2.spawns;
       rec.tests_per_save = s2.tests;
     }
   } finally {
@@ -404,6 +428,7 @@ for (let n = 1; n <= runs; n++) {
     Object.entries(rec).filter(([, v]) => typeof v === "number").map(([k, v]) => [k, Math.round(v)])
   );
   console.log(`session ${n}: ${JSON.stringify(flat)}`);
+  console.log(`  spawns ${JSON.stringify(rec.spawns)}`);
   if (rec.save_1_timing) console.log(`  save_1 ${rec.save_1_timing}\n  save_2 ${rec.save_2_timing}`);
   // Let the previous session's processes exit before the next one starts.
   await new Promise((r) => setTimeout(r, 2500));
@@ -425,6 +450,7 @@ for (const [k, v] of Object.entries(summary)) console.log(`${k.padEnd(16)} ${Str
 
 if (out) {
   fs.mkdirSync(path.dirname(out), { recursive: true });
-  fs.writeFileSync(out, JSON.stringify({ label, scenario, root, timestamp: new Date().toISOString(), summary, sessions }, null, 2));
+  const git = (() => { try { return execSync("git rev-parse --short HEAD", { cwd: ext }).toString().trim(); } catch { return "noc"; } })();
+  fs.writeFileSync(out, JSON.stringify({ label, scenario, root, git, timestamp: new Date().toISOString(), summary, sessions }, null, 2));
   console.log(`\nwrote ${out}`);
 }
