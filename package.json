@@ -115,7 +115,7 @@
         },
         "dotnetImpact.warmStartMaxHosts": {
           "type": "number",
-          "default": 4,
+          "default": 2,
           "minimum": 0,
           "description": "Upper bound on testhosts started by dotnetImpact.warmStart (one per test project and target framework, ~100 MB each). Projects that failed last or ran most recently go first; the rest start on the first save that needs them."
         },

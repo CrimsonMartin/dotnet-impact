@@ -16,9 +16,9 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
-      # Pin the .NET 10 SDK in its own root: hosted runners now default to
-      # SDK 11, under which the suite and the benches hang (first seen
-      # 2026-12-13, on master as well). A separate install dir keeps the
+      # Pin the .NET 10 SDK in its own root: hosted runners default to SDK 11
+      # and this job is the gate, so it must not move with the runner image
+      # (SDK 11 has its own jobs below). A separate install dir keeps the
       # preinstalled SDKs invisible to `dotnet --list-sdks`.
       - uses: actions/setup-dotnet@v5
         with:
@@ -49,9 +49,9 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
-      # Pin the .NET 10 SDK in its own root: hosted runners now default to
-      # SDK 11, under which the suite and the benches hang (first seen
-      # 2026-12-13, on master as well). A separate install dir keeps the
+      # Pin the .NET 10 SDK in its own root: hosted runners default to SDK 11
+      # and this job is the gate, so it must not move with the runner image
+      # (SDK 11 has its own jobs below). A separate install dir keeps the
       # preinstalled SDKs invisible to `dotnet --list-sdks`.
       - uses: actions/setup-dotnet@v5
         with:
@@ -66,3 +66,66 @@ jobs:
           name: bench-smoke
           path: bench/results/smoke/
           retention-days: 14
+
+  # The same guard with only the .NET 11 SDK visible. Its vstest.console
+  # (18.12) has no test-session API, which used to hang the session helper
+  # (first seen 2026-12-13); Impact now restores a session-capable
+  # vstest.console from NuGet there.
+  # The fixtures target net10.0/net8.0, so those runtimes (not SDKs) are
+  # added to the same root.
+  bench-smoke-sdk11:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 11.0.x
+        env:
+          DOTNET_INSTALL_DIR: /home/runner/.dotnet-11
+      - name: Add the .NET 10 and 8 runtimes
+        run: |
+          curl -sSL -o "$RUNNER_TEMP/dotnet-install.sh" https://dot.net/v1/dotnet-install.sh
+          for channel in 10.0 8.0; do
+            bash "$RUNNER_TEMP/dotnet-install.sh" --channel "$channel" --runtime dotnet --install-dir /home/runner/.dotnet-11
+          done
+      - run: dotnet --list-sdks && dotnet --list-runtimes
+      - run: npm run bench:smoke
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: bench-smoke-sdk11
+          path: bench/results/smoke/
+          retention-days: 14
+
+  # Informational: the full suite with only the .NET 11 SDK visible. Not
+  # required; the SDK 10 `test` job stays the gate.
+  test-sdk11:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 11.0.x
+        env:
+          DOTNET_INSTALL_DIR: /home/runner/.dotnet-11
+      - name: Add the .NET 10 and 8 runtimes
+        run: |
+          curl -sSL -o "$RUNNER_TEMP/dotnet-install.sh" https://dot.net/v1/dotnet-install.sh
+          for channel in 10.0 8.0; do
+            bash "$RUNNER_TEMP/dotnet-install.sh" --channel "$channel" --runtime dotnet --install-dir /home/runner/.dotnet-11
+          done
+      - run: dotnet --list-sdks && dotnet --list-runtimes
+      - run: npm test

@@ -129,7 +129,7 @@ All under `dotnetImpact.*`; defaults shown.
 | `externalDebounceMs` | `1000` | Burst window for those external changes: one git operation becomes one run. |
 | `persistentTestSessions` | `true` | Keep warm testhosts alive between runs (the hot-patch fast path needs this). |
 | `warmStart` | `false` | Start testhosts and load hot-patch baselines right after startup, so the first save is already a hot patch. Costs memory from the moment the window opens (~170 MB helper + vstest.console, ~100-175 MB per testhost, 250-400 MB delta service). |
-| `warmStartMaxHosts` | `4` | Upper bound on testhosts `warmStart` starts; last-failed and most recently run projects first, the rest start with the first save that needs them. |
+| `warmStartMaxHosts` | `2` | Upper bound on testhosts `warmStart` starts; last-failed and most recently run projects first, the rest start with the first save that needs them. |
 | `reusePreviousBuild` | `false` | First save after a reopen: hot-patch onto the previous session's build when it provably still matches, instead of building. Slower first save, faster second. |
 | `idleReleaseMinutes` | `30` | Stop the warm test processes after this long without a run (`0` = keep them). The next save starts cold. |
 | `autoBuildMap` | `true` | Build/refresh the impact map in the background when unmapped test classes exist. |

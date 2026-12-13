@@ -91,7 +91,7 @@ const editRegex = new RegExp(get("--edit-regex", "x \\+ \\d+"));
 const editReplace = get("--replace", "x + %N");
 // Opt-in startup warm-up (dotnetImpact.warmStart): off unless asked for.
 const warmStart = argv.includes("--warm-start");
-const warmMaxHosts = Number(get("--warm-max-hosts", "4"));
+const warmMaxHosts = Number(get("--warm-max-hosts", "2"));
 // Think time between the two saves (0 = back to back, the worst case for
 // anything the first save leaves running in the background).
 const pauseMs = Number(get("--pause", "0"));

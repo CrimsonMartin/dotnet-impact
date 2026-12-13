@@ -1393,7 +1393,7 @@ export class Runner {
       const owner = this.map.entry(cls)?.csproj;
       if (owner) failing.add(owner);
     }
-    const maxHosts = Math.max(0, opts.maxHosts ?? 4);
+    const maxHosts = Math.max(0, opts.maxHosts ?? 2);
     const seenBaselines = new Set<string>();
     const picked: string[] = [];
     let planned = 0;
