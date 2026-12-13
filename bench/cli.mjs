@@ -5,7 +5,7 @@
 //   (a) no daemon          --no-daemon: shadow sync + build + dotnet test
 //   (b) daemon, first run  first request after `impact serve --detach`
 //   (c) daemon, steady     method-body edits (median); each must hit the fast path
-//   (d) daemon, rude edit  API change (signature) the EnC engine refuses: build path
+//   (d) daemon, rude edit  an edit the EnC engine refuses (MethodImpl change): build path
 //
 // plus the daemon's resident memory (`impact serve --status`) after (c).
 //
@@ -53,13 +53,22 @@ function bodyEdit() {
   literal++;
   fs.writeFileSync(supportFile, original.replace(/int n = x \+ \d+;/, `int n = x + ${literal};`));
 }
-/** Signature change: compiles for every caller, refused by EnC (rude edit). */
+/**
+ * Rude edit: toggles a MethodImpl attribute on the edited method, which the
+ * EnC engine refuses (not an applicable delta) while every caller stays
+ * binary compatible, so the run must take the build path and still pass.
+ * (A signature change is refused too, but today's minimal rebuild does not
+ * recompile callers in other projects for it, with or without the daemon.)
+ */
+let rude = false;
 function rudeEdit() {
   literal++;
+  rude = !rude;
+  const attr = "[System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]\n    ";
   fs.writeFileSync(
     supportFile,
     original
-      .replace("public static int Do(int x)", `public static int Do(int x, int unused${literal} = 0)`)
+      .replace("public static int Do(int x)", `${rude ? attr : ""}public static int Do(int x)`)
       .replace(/int n = x \+ \d+;/, `int n = x + ${literal};`)
   );
 }
@@ -132,7 +141,7 @@ try {
 
   rudeEdit();
   record("d_daemon_rude_edit", impact(["run", supportRel]), { fastPath: lastFastPath() });
-  bodyEdit(); // back to the original signature (another rude edit, built)
+  rudeEdit(); // and back: rude again
   record("d_daemon_rude_revert", impact(["run", supportRel]), { fastPath: lastFastPath() });
   bodyEdit();
   record("c_daemon_after_rude", impact(["run", supportRel]), { fastPath: lastFastPath() });
