@@ -74,6 +74,30 @@
 - The README's claim that the CLI default uses only the dirty tree was wrong:
   it uses the branch's committed changes since the auto-detected base plus
   the dirty tree. The CLI reference moved to `docs/cli.md`.
+- A new checkout of a repository Impact already knows (a `git worktree`, as
+  AI coding agents create one per task) no longer starts cold. Its cache is
+  seeded from another checkout of the same repository: impact map rows that
+  are provably valid for the new tree (rows reading a file that differs are
+  widened to an over-approximation until the next map build), learned
+  bindings, test lists of projects whose code is identical, and the
+  reusable part of the shadow build outputs (NuGet assets, code generator
+  outputs; never compiled first-party assemblies, never anything that
+  embeds the other checkout's paths). Stamps, digests and hot-patch
+  baselines are never shared. One output line says what was seeded. Turn it
+  off with `dotnetImpact.cache.seedFromSiblings` /
+  `dotnetImpact.cache.seedBuildOutputs` or `IMPACT_SEED=0` /
+  `IMPACT_SEED_BUILD=0`. See docs/worktrees.md.
+- The four helper programs are built once per helper version and shared by
+  all repositories (`<cache root>/helpers/`), instead of once per repository
+  cache. Concurrent first builds are serialized; a build is published by an
+  atomic rename and never rewritten.
+- The cache of a deleted checkout of the same repository (an agent's
+  removed worktree) is removed, shadow worktree registration included, the
+  next time a checkout of that repository opens, not at the next daily
+  prune.
+- Impact's own copy of rebuilt dependency outputs into test output folders
+  replaces the destination file instead of writing into it, so it can never
+  write through a hard link.
 
 ## 0.5.0
 

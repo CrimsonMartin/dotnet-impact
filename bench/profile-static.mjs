@@ -38,7 +38,7 @@ await runner.buildMap({ discovered: {} });
 // Now the helper is built and the shadow has assemblies. Re-run the helper
 // directly with phase timers, several times.
 const cacheDir = cacheDirFor(root);
-const dll = path.join(cacheDir, "staticmap-bin", "ImpactStaticMap.dll");
+const dll = await runner.staticMapper.helperDll();
 const input = path.join(cacheDir, "staticmap-input.json");
 if (!fs.existsSync(dll) || !fs.existsSync(input)) {
   console.error(`helper/input not found: ${dll} / ${input}`);

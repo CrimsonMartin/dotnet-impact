@@ -127,6 +127,78 @@ export function cacheDirFor(repoRoot: string): string {
   return path.join(cacheRoot(), `${path.basename(repoRoot)}-${hash}`);
 }
 
+/**
+ * The repository a checkout belongs to: its git common directory, resolved.
+ * Every worktree of one clone shares it (and with it the object store), so
+ * it identifies "the same repository" across checkout paths. Read from the
+ * `.git` entry without spawning git; undefined when there is none.
+ */
+export function gitCommonDirSync(repoRoot: string): string | undefined {
+  let dir = path.resolve(repoRoot);
+  for (;;) {
+    const dotGit = path.join(dir, ".git");
+    let st: fs.Stats | undefined;
+    try {
+      st = fs.statSync(dotGit);
+    } catch {
+      st = undefined;
+    }
+    if (st?.isDirectory()) return realOrResolved(dotGit);
+    if (st?.isFile()) {
+      try {
+        const m = fs.readFileSync(dotGit, "utf8").match(/^gitdir:\s*(.+?)\s*$/m);
+        if (!m) return undefined;
+        const gitdir = path.resolve(dir, m[1]);
+        // A linked worktree's gitdir holds a `commondir` file; a submodule's does not.
+        try {
+          const common = fs.readFileSync(path.join(gitdir, "commondir"), "utf8").trim();
+          return realOrResolved(path.resolve(gitdir, common));
+        } catch {
+          return realOrResolved(gitdir);
+        }
+      } catch {
+        return undefined;
+      }
+    }
+    const parent = path.dirname(dir);
+    if (parent === dir) return undefined;
+    dir = parent;
+  }
+}
+
+/**
+ * Overwrite `dst` with a copy of `src` as a NEW file: copy to a temporary
+ * name beside it, then rename over it. A plain copyFileSync onto an existing
+ * file writes into its inode, i.e. THROUGH a hard link into whatever else
+ * shares it (the NuGet package cache, another project's output, a sibling
+ * shadow) once outputs are hard-linked. The rename only replaces this
+ * directory entry. It also leaves a process that has the old file mapped
+ * (a testhost on Linux) reading the old bytes instead of torn ones. Throws
+ * like copyFileSync (e.g. dst held open on Windows); dst is then untouched.
+ */
+export function replaceFileCopy(src: string, dst: string): void {
+  const tmp = `${dst}.impact-${process.pid}.tmp`;
+  try {
+    fs.copyFileSync(src, tmp);
+    fs.renameSync(tmp, dst);
+  } catch (e) {
+    try {
+      fs.rmSync(tmp, { force: true });
+    } catch {
+      /* ignore */
+    }
+    throw e;
+  }
+}
+
+function realOrResolved(p: string): string {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
 export function toRepoRelative(repoRoot: string, file: string): string {
   return path.relative(repoRoot, path.resolve(file)).split(path.sep).join("/");
 }

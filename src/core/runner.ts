@@ -38,7 +38,7 @@ import { LearnedBindings, learnedSelection, selectLearningTargets } from "./bind
 import { collectCsFiles, parseRegistrations, resolveSeeds } from "./registrations";
 import { findBuiltDll, findBuiltDlls, StaticMapper } from "./staticmap";
 import { parseTrx, TestOutcome } from "./trx";
-import { cacheDirFor, classFilter, exec, git, parseStatusZ, toRepoRelative } from "./util";
+import { cacheDirFor, classFilter, exec, git, parseStatusZ, replaceFileCopy, toRepoRelative } from "./util";
 import type { SessionRunner } from "./vstestSession";
 import {
   recentRuns,
@@ -50,6 +50,7 @@ import {
   WarmStartResult,
 } from "./warm";
 import { ensureShadow, Shadow, syncOverlay } from "./worktree";
+import { SeedReport, seedDisabledByEnv, seedFromSibling, sweepOrphanSiblings } from "./siblings";
 
 export { parseTrx } from "./trx";
 export type { TestOutcome } from "./trx";
@@ -101,6 +102,18 @@ export class Runner {
    * default.
    */
   learnedBindingsEnabled = true;
+  /**
+   * Seed a brand-new cache from another checkout of the same repository
+   * (siblings.ts). The extension mirrors dotnetImpact.cache.seedFromSiblings;
+   * IMPACT_SEED=0 turns it off everywhere.
+   */
+  seedFromSiblings = true;
+  /** Also seed shadow build outputs (dotnetImpact.cache.seedBuildOutputs; IMPACT_SEED_BUILD=0). */
+  seedBuildOutputs = true;
+  /** What seeding did for this cache in this process, if it ran. */
+  lastSeed: SeedReport | undefined;
+  private orphanSweepStarted = false;
+  private seedRestorePending = false;
   private shadow: Shadow | null = null;
   private graph: ProjectGraph | null = null;
   private settingsFile: string | undefined;
@@ -179,17 +192,62 @@ export class Runner {
   }
 
   async prepare(): Promise<Shadow> {
-    this.shadow = await ensureShadow(this.repoRoot);
+    const seed = this.seedFromSiblings && !seedDisabledByEnv();
+    this.shadow = await ensureShadow(this.repoRoot, seed ? { onCreated: (dir, head) => this.seedNewShadow(dir, head) } : {});
+    if (!this.orphanSweepStarted) {
+      // After seeding (an orphan can be the best seed), once per process:
+      // caches of deleted checkouts of this repository go now, not at the
+      // next daily prune.
+      this.orphanSweepStarted = true;
+      await sweepOrphanSiblings(this.repoRoot, { log: (m) => this.logSink(m) }).catch(() => undefined);
+    }
     // Captured BEFORE the sync reads git status: everything modified before
     // this instant is guaranteed to be in the shadow afterwards.
     this.syncedAtMs = Date.now();
     await syncOverlay(this.shadow);
+    if (this.seedRestorePending) {
+      // A seeded shadow may reach its first minimal build (no restore of its
+      // own) without the startup solution build a cold one gets: restore it
+      // once, after the overlay, for this location (restore outputs are
+      // never seeded: they embed absolute paths).
+      this.seedRestorePending = false;
+      await this.restoreShadow();
+    }
     this.graph = buildProjectGraph(this.repoRoot);
     // Instrument only first-party assemblies (derived from the graph, not config).
     const names = [...this.graph.projects.values()].map((p) => p.assemblyName);
     this.settingsFile = path.join(this.shadow.dir, ".impact-runsettings.xml");
     fs.writeFileSync(this.settingsFile, buildRunsettings(names));
     return this.shadow;
+  }
+
+  /** ensureShadow's hook for a freshly created shadow: seed from a sibling checkout's cache. */
+  private async seedNewShadow(dir: string, head: string): Promise<void> {
+    try {
+      const report = await seedFromSibling(this.repoRoot, dir, head, {
+        buildOutputs: this.seedBuildOutputs,
+        log: (m) => this.logSink(m),
+      });
+      if (!report) return;
+      this.lastSeed = report;
+      this.seedRestorePending = true;
+      this.map.reload();
+      this.bindings.reload();
+      this.logSink(report.summary);
+    } catch (e) {
+      this.logSink(`seed: skipped (${e instanceof Error ? e.message : String(e)})`);
+    }
+  }
+
+  /** `dotnet restore` of the shadow's solution (best-effort; a later build restores anyway). */
+  private async restoreShadow(): Promise<void> {
+    const sln = fs
+      .readdirSync(this.repoRoot)
+      .find((f) => f.toLowerCase().endsWith(".sln") || f.toLowerCase().endsWith(".slnx"));
+    if (!sln || !this.shadow) return;
+    const t0 = Date.now();
+    const res = await exec("dotnet", ["restore", path.join(this.shadow.dir, sln), "--nologo", "--verbosity", "quiet"], this.shadow.dir);
+    this.logSink(`seed: restored ${sln} in ${Date.now() - t0} ms${res.code === 0 ? "" : " (failed; the first build restores)"}`);
   }
 
   /**
@@ -913,7 +971,7 @@ export class Runner {
             const dst = path.join(outDir, path.basename(src));
             if (fs.existsSync(src) && fs.existsSync(dst)) {
               try {
-                fs.copyFileSync(src, dst);
+                replaceFileCopy(src, dst);
               } catch (e) {
                 // src replaced mid-copy, or dst still held by a testhost
                 // (Windows): the run proceeds on dst's existing copy.
@@ -2125,6 +2183,9 @@ export class Runner {
     if (!cancelled) {
       const removed = this.map.prune(alive, liveProjects);
       if (removed.length > 0) opts.onPhase?.(`pruned ${removed.length} stale map entries`);
+      // A seeded row the static pass produced nothing for stays widened (an
+      // over-approximation) but stops asking for map builds.
+      this.map.settleSeeded();
     }
     this.map.save();
     this.staticMapCurrent = true; // map now reflects this shadow state
@@ -2222,6 +2283,9 @@ export class Runner {
         if (!this.map.has(cls) && !this.map.has(outermostClass(cls))) out.add(cls);
       }
     }
+    // Rows seeded from another checkout that are not provably valid here
+    // (siblings.ts) are widened stand-ins: they ask for a map build too.
+    for (const cls of this.map.seededClasses()) out.add(cls);
     return [...out].sort();
   }
 
