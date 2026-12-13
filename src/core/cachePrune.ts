@@ -52,6 +52,11 @@ const HEAVY_DIRS = ["shadow", "coverage-warm", "binlogs", "hotpatch-hosts"];
  */
 const BUILD_STATE_FILES = ["binlogs.json", "build-stamp.json", "own-stamps.json", "overlay-manifest.json"];
 
+/** What takes time to relearn; a cache holding any of it is never treated as junk. */
+const LEARNED_STATE = ["impact-map.json", "learned-bindings.json", "discovery-cache.json"];
+/** Budget eviction ignores caches with less rebuildable content than this. */
+const BUDGET_MIN_EVICT_BYTES = 1024 * 1024;
+
 export const DEFAULT_STALE_DAYS = 30;
 export const DEFAULT_REMOVE_AFTER_DAYS = 180;
 export const DEFAULT_MAX_SIZE_GB = 20;
@@ -487,17 +492,19 @@ export function planPrune(
     if (c.sourceState === "missing") add(c, "all", "orphaned");
     else if (removeMs > 0 && age >= removeMs) add(c, "all", "expired");
     else if (staleMs > 0 && age >= staleMs) {
-      // No meta and no shadow: nothing says whose cache this is and nothing
-      // in it is worth a rebuild-not-relearn reopen.
-      if (c.owner === "unknown") add(c, "all", "unowned");
+      // No meta, no shadow and no learned state: nothing says whose cache
+      // this is and nothing in it is worth keeping for a reopen.
+      if (c.owner === "unknown" && !LEARNED_STATE.some((f) => f in c.parts)) add(c, "all", "unowned");
       else if (c.heavyBytes > 0) add(c, "heavy", "stale");
     }
   }
 
   let total = caches.reduce((n, c) => n + c.sizeBytes, 0) - actions.reduce((n, a) => n + a.bytes, 0);
   if (budget > 0 && total > budget) {
+    // Caches with next to nothing rebuildable cannot help; evicting them in
+    // LRU order would only churn dozens of tiny directories.
     const lru = caches
-      .filter((c) => !c.current && !planned.has(c) && c.heavyBytes > 0)
+      .filter((c) => !c.current && !planned.has(c) && c.heavyBytes >= BUDGET_MIN_EVICT_BYTES)
       .sort((a, b) => a.lastUsedMs - b.lastUsedMs);
     for (const c of lru) {
       if (total <= budget) break;
@@ -606,7 +613,9 @@ async function removeCache(
 // Tidying the current repo's cache
 // ---------------------------------------------------------------------------
 
-const TFM_RE = /^net(coreapp|standard)?\d/i;
+/** Written by WarmCoverage once an instrumented copy is complete (coverageSession.ts). */
+const COVERAGE_STAMP = ".impact-cov-stamp";
+const TFM_RE =/^net(coreapp|standard)?\d/i;
 
 async function subdirs(dir: string): Promise<string[]> {
   try {
@@ -664,7 +673,8 @@ async function newestMtime(dir: string): Promise<number> {
  * reads it any more:
  *
  *   - coverage-warm copies whose source output directory no longer exists in
- *     the shadow (a copy is keyed by that directory's path);
+ *     the shadow (a copy is keyed by that directory's path), and copies more
+ *     than a day old that were never completed (no stamp: never reused);
  *   - binlogs/complogs named after a project that exists neither in the repo
  *     nor in the shadow;
  *   - bin/obj target-framework directories in the shadow that the project's
@@ -713,7 +723,20 @@ export async function findUnusedInCache(repoRoot: string): Promise<Array<{ path:
   }
   const covBin = path.join(cacheDir, "coverage-warm", "bin");
   for (const name of await subdirs(covBin)) {
-    if (!liveKeys.has(name)) await note(path.join(covBin, name), "coverage copy of an output directory that no longer exists");
+    const copy = path.join(covBin, name);
+    if (!liveKeys.has(name)) {
+      await note(copy, "coverage copy of an output directory that no longer exists");
+      continue;
+    }
+    // The stamp is written last. A copy without one is never reused (the next
+    // refresh deletes and re-mirrors it); a day's grace keeps one that is
+    // being written right now.
+    try {
+      if (!fs.existsSync(path.join(copy, COVERAGE_STAMP)) && Date.now() - fs.statSync(copy).mtimeMs > DAY_MS)
+        await note(copy, "coverage copy that was never completed");
+    } catch {
+      /* vanished */
+    }
   }
 
   // binlogs / complogs of projects that are gone.
@@ -872,9 +895,28 @@ export async function pruneCaches(opts: PruneOptions = {}): Promise<PruneReport 
   const release = dryRun ? () => undefined : await acquireFileLock(path.join(root, PRUNE_LOCK), 0, { exclusive: true });
   if (!release) return null;
   try {
+    // Tidy the current repo first: what that frees counts toward the budget
+    // before any other repo is evicted for it.
+    let current: PruneReport["current"] = { freedBytes: 0, items: [] };
+    let tidySkipped: string | undefined;
+    if (opts.currentRepo) {
+      try {
+        const t = await tidyCurrentRepo(root, opts.currentRepo, dryRun);
+        current = { freedBytes: t.freedBytes, items: t.items };
+        tidySkipped = t.skipped;
+      } catch (e) {
+        log(`cache: could not tidy the current repo's cache: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
     const scan = await scanCaches({ ...opts, root, now });
+    if (dryRun) {
+      // Nothing was deleted; plan as if it had been.
+      const cur = scan.caches.find((c) => c.current);
+      if (cur) cur.sizeBytes = Math.max(0, cur.sizeBytes - current.freedBytes);
+    }
     const plan = planPrune(scan.caches, { ...opts, now });
     const skipped = [...scan.skipped, ...plan.skipped];
+    if (tidySkipped) skipped.push({ name: path.basename(cacheDirFor(opts.currentRepo!)), reason: `tidy skipped: ${tidySkipped}` });
     const actions: PruneReport["actions"] = [];
     for (const a of plan.actions) {
       if (dryRun) {
@@ -891,17 +933,7 @@ export async function pruneCaches(opts: PruneOptions = {}): Promise<PruneReport 
         log(`cache: could not prune ${a.cache.name}: ${error}`);
       }
     }
-    let current: PruneReport["current"] = { freedBytes: 0, items: [] };
-    if (opts.currentRepo) {
-      try {
-        const t = await tidyCurrentRepo(root, opts.currentRepo, dryRun);
-        current = { freedBytes: t.freedBytes, items: t.items };
-        if (t.skipped) skipped.push({ name: path.basename(cacheDirFor(opts.currentRepo)), reason: `tidy skipped: ${t.skipped}` });
-      } catch (e) {
-        log(`cache: could not tidy the current repo's cache: ${e instanceof Error ? e.message : String(e)}`);
-      }
-    }
-    const totalBefore = scan.caches.reduce((n, c) => n + c.sizeBytes, 0);
+    const totalBefore = scan.caches.reduce((n, c) => n + c.sizeBytes, 0) + current.freedBytes;
     const freedBytes = actions.reduce((n, a) => n + a.freedBytes, 0) + current.freedBytes;
     const totalAfter = Math.max(0, totalBefore - freedBytes);
     const budget = opts.maxSizeBytes ?? DEFAULT_MAX_SIZE_GB * 1024 ** 3;
@@ -910,7 +942,6 @@ export async function pruneCaches(opts: PruneOptions = {}): Promise<PruneReport 
       overBudget: budget > 0 && totalAfter > budget,
     };
     const summary = summarize(partial);
-    if (summary && freedBytes > 0) log(summary);
     return { ...partial, summary };
   } finally {
     release();
@@ -946,7 +977,10 @@ export async function autoPrune(opts: PruneOptions = {}): Promise<PruneReport | 
   } finally {
     claim();
   }
-  return pruneCaches({ ...opts, root, now, dryRun: false });
+  const report = await pruneCaches({ ...opts, root, now, dryRun: false });
+  // One line, and only when something was actually freed.
+  if (report && report.summary && report.freedBytes > 0) opts.log?.(report.summary);
+  return report;
 }
 
 /**

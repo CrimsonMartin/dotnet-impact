@@ -223,6 +223,17 @@ test("unowned legacy cache (no meta, no shadow): removed whole once stale, kept 
   const report = (await pruneCaches({ now: Date.now() + 31 * DAY }))!;
   assert.equal(report.actions.find((a) => a.cache.dir === cache)!.reason, "unowned");
   assert.ok(!fs.existsSync(cache));
+
+  // The same, but holding learned state: treated as stale, the state survives.
+  const learned = path.join(ROOT, "some-repo-0123456789ac");
+  fs.mkdirSync(path.join(learned, "staticmap-bin"), { recursive: true });
+  fs.writeFileSync(path.join(learned, "staticmap-bin", "ImpactStaticMap.dll"), "x");
+  fs.writeFileSync(path.join(learned, "impact-map.json"), "{}");
+  const r2 = (await pruneCaches({ now: Date.now() + 31 * DAY }))!;
+  assert.deepEqual(r2.actions.map((a) => [a.cache.dir, a.kind, a.reason]), [[learned, "heavy", "stale"]]);
+  assert.ok(!fs.existsSync(path.join(learned, "staticmap-bin")));
+  assert.ok(fs.existsSync(path.join(learned, "impact-map.json")));
+  fs.rmSync(learned, { recursive: true, force: true });
 });
 
 test("entries that are not cache directories are never touched", async () => {
@@ -403,10 +414,15 @@ test("tidy current repo: dead coverage copies, build logs and target frameworks 
   fs.utimesSync(path.join(proj, "obj", "project.assets.json"), restoredAt, restoredAt);
 
   const liveKey = coverageCopyKey(path.join(proj, "bin", "Debug", "net8.0"));
-  for (const k of [liveKey, "deadbeef"]) {
+  // A complete copy, a copy of a vanished dir, an abandoned copy and one still being written.
+  const abandonedKey = coverageCopyKey(path.join(proj, "bin", "Debug", "net7.0"));
+  const inFlightKey = coverageCopyKey(path.join(proj, "bin", "Debug", "not-a-tfm"));
+  for (const k of [liveKey, "deadbeef", abandonedKey, inFlightKey]) {
     fs.mkdirSync(path.join(cache, "coverage-warm", "bin", k), { recursive: true });
     fs.writeFileSync(path.join(cache, "coverage-warm", "bin", k, "A.dll"), "x");
   }
+  fs.writeFileSync(path.join(cache, "coverage-warm", "bin", liveKey, ".impact-cov-stamp"), "stamp");
+  fs.utimesSync(path.join(cache, "coverage-warm", "bin", abandonedKey), old, old);
   fs.mkdirSync(path.join(cache, "binlogs"));
   for (const f of ["A.binlog", "A.complog", "Gone.binlog", "Gone.complog", "notes.txt"])
     fs.writeFileSync(path.join(cache, "binlogs", f), "x");
@@ -415,20 +431,21 @@ test("tidy current repo: dead coverage copies, build logs and target frameworks 
   assert.deepEqual(found, [
     "binlogs/Gone.binlog",
     "binlogs/Gone.complog",
+    `coverage-warm/bin/${abandonedKey}`,
     "coverage-warm/bin/deadbeef",
     "shadow/src/A/bin/Debug/net6.0",
     "shadow/src/A/bin/Release/net8.0",
     "shadow/src/A/obj/Debug/net6.0",
     "shadow/src/A/obj/Release/net8.0",
-  ]);
+  ].sort());
 
   const dry = (await pruneCaches({ currentRepo: repo, dryRun: true }))!;
-  assert.equal(dry.current.items.length, 7);
+  assert.equal(dry.current.items.length, 8);
   assert.ok(fs.existsSync(path.join(cache, "coverage-warm", "bin", "deadbeef")));
 
   const report = (await pruneCaches({ currentRepo: repo }))!;
-  assert.equal(report.current.items.length, 7);
-  assert.match(report.summary, /7 unused in this repo/);
+  assert.equal(report.current.items.length, 8);
+  assert.match(report.summary, /8 unused in this repo/);
   for (const rel of found) assert.ok(!fs.existsSync(path.join(cache, rel)), `${rel} removed`);
   for (const rel of [
     `coverage-warm/bin/${liveKey}/A.dll`,
@@ -516,6 +533,56 @@ test("autoPrune: at most once a day, and never while another process prunes", as
   assert.ok(fs.existsSync(cacheDirFor(repo2)));
   assert.ok(await autoPrune({ now: Date.now() + DAY + 1000 }));
   assert.ok(!fs.existsSync(cacheDirFor(repo2)));
+});
+
+test("impact cache status|prune|clear", async () => {
+  const { runCacheCommand } = await import("../core/cacheCli");
+  const { parseCliArgs, validateCommandArgs } = await import("../core/cliArgs");
+  const run = async (argv: string[], repo?: string) => {
+    const parsed = parseCliArgs(argv);
+    assert.deepEqual([...parsed.errors, ...validateCommandArgs(parsed)], []);
+    const out: string[] = [];
+    const err: string[] = [];
+    const code = await runCacheCommand(parsed, repo, (l) => out.push(l), (l) => err.push(l));
+    return { code, out: out.join("\n"), err: err.join("\n") };
+  };
+  const gone = scaffoldRepo();
+  const live = scaffoldRepo();
+  own(gone);
+  own(live);
+  fillCache(gone);
+  addShadow(live);
+  fillCache(live);
+  deleteRepo(gone);
+  const goneName = path.basename(cacheDirFor(gone));
+
+  const status = await run(["cache", "status"], live);
+  assert.equal(status.code, 0);
+  assert.match(status.out, new RegExp(`${goneName}.*source gone`));
+  assert.match(status.out, new RegExp(`${path.basename(cacheDirFor(live))}.*current`));
+
+  const dry = await run(["cache", "prune", "--dry-run"], live);
+  assert.equal(dry.code, 0);
+  assert.match(dry.out, new RegExp(`would remove cache ${goneName} \\(orphaned`));
+  assert.ok(fs.existsSync(cacheDirFor(gone)));
+
+  const real = await run(["cache", "prune"], live);
+  assert.match(real.out, new RegExp(`removed cache ${goneName} \\(orphaned`));
+  assert.match(real.out, /cache: freed .* \(1 orphaned, 1 unused in this repo\)/); // fillCache's dead coverage copy
+  assert.ok(!fs.existsSync(cacheDirFor(gone)));
+  assert.ok(fs.existsSync(path.join(cacheDirFor(live), "shadow")), "current repo untouched");
+
+  const clear = await run(["cache", "clear"], live);
+  assert.equal(clear.code, 0);
+  assert.ok(!fs.existsSync(cacheDirFor(live)));
+  assert.doesNotMatch(worktrees(live), /shadow/);
+
+  assert.equal((await run(["cache", "clear"])).code, 1, "clear needs a repository");
+  assert.equal((await run(["cache"])).code, 2);
+  assert.equal((await run(["cache", "bogus"])).code, 2);
+  assert.equal((await run(["cache", "status", "--dry-run"])).code, 2);
+  assert.equal((await run(["cache", "prune", "--stale-days", "soon"])).code, 2);
+  assert.deepEqual(validateCommandArgs(parseCliArgs(["status", "--dry-run"])), ["--dry-run is not valid for status"]);
 });
 
 test("the cache root honours IMPACT_CACHE_DIR", () => {
