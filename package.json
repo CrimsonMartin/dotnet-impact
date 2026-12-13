@@ -90,6 +90,28 @@
           "default": true,
           "description": "Keep vstest test sessions (pre-warmed testhosts) alive between runs so incremental runs skip process startup. Falls back to plain dotnet test when unavailable."
         },
+        "dotnetImpact.reusePreviousBuild": {
+          "type": "boolean",
+          "default": true,
+          "description": "On the first save after reopening (or after an idle release), skip the rebuild when the previous session's build is provably still current: sources unchanged apart from the saved files, dlls byte-identical to the ones their hot-patch baselines were built from. The save then goes out as a hot patch. Anything that does not verify builds as before. Spawns nothing until that save."
+        },
+        "dotnetImpact.warmStart": {
+          "type": "boolean",
+          "default": false,
+          "description": "Start testhosts and load hot-patch baselines in the background right after startup, so even the first save is a hot patch (~0.3 s instead of ~2-4 s). Costs resident memory from the moment the window opens: roughly 170 MB for the session helper + vstest.console, ~100 MB per warm testhost and 200+ MB for the delta service, until dotnetImpact.idleReleaseMinutes releases them. Off by default; without it the first save does the same work on demand."
+        },
+        "dotnetImpact.warmStartMaxHosts": {
+          "type": "number",
+          "default": 4,
+          "minimum": 0,
+          "description": "Upper bound on testhosts started by dotnetImpact.warmStart (one per test project and target framework, ~100 MB each). Projects that failed last or ran most recently go first; the rest start on the first save that needs them."
+        },
+        "dotnetImpact.idleReleaseMinutes": {
+          "type": "number",
+          "default": 30,
+          "minimum": 0,
+          "description": "Release the warm test processes (session helper, vstest.console, testhosts, delta service, warm-coverage hosts) after this many minutes without a test run. The next save starts cold, like the first save of a session. 0 keeps them until the window closes."
+        },
         "dotnetImpact.liveMapRefresh": {
           "type": "boolean",
           "default": true,

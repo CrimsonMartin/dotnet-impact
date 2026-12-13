@@ -59,6 +59,7 @@ var stdout = Console.Out;
 void Emit(object payload) => stdout.WriteLine(JsonSerializer.Serialize(payload));
 
 Emit(new { type = "ready" });
+JitWarmup.Start();
 string? line;
 while ((line = Console.ReadLine()) != null)
 {
@@ -1063,5 +1064,114 @@ static class ApiGuard
         // members default private.
         return node is not Microsoft.CodeAnalysis.CSharp.Syntax.BaseTypeDeclarationSyntax
             || node.Parent is Microsoft.CodeAnalysis.CSharp.Syntax.TypeDeclarationSyntax;
+    }
+}
+
+/// <summary>
+/// The first emit of a fresh service is dominated by one-off process costs —
+/// JIT of the compiler and the EnC engine, MEF composition — not by the edit:
+/// seconds, against ~100 ms for every emit after it. This runs one throwaway
+/// Edit-and-Continue round trip on a private one-method project, on a
+/// background thread, the moment the service is up: by the time the first
+/// real delta is asked for (the complogs still have to load, the testhosts
+/// to start) most of that cost is paid. Its own workspace and session; it
+/// never touches the real solution. IMPACT_ENC_WARMUP=0 turns it off.
+/// </summary>
+static class JitWarmup
+{
+    public static void Start()
+    {
+        if (Environment.GetEnvironmentVariable("IMPACT_ENC_WARMUP") == "0") return;
+        new Thread(Run) { IsBackground = true, Name = "impact-enc-warmup" }.Start();
+    }
+
+    private static void Run()
+    {
+        var debug = Environment.GetEnvironmentVariable("IMPACT_ENC_DEBUG") == "1";
+        var dir = Path.Combine(Path.GetTempPath(), "impact-enc-warmup-" + Environment.ProcessId);
+        try
+        {
+            Directory.CreateDirectory(dir);
+            var file = Path.Combine(dir, "W.cs");
+            var dll = Path.Combine(dir, "W.dll");
+            var encoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+            SourceText Version(int k) => SourceText.From(
+                "public static class W { public static int F(int x) { return x + " + k + "; } }\n",
+                encoding, SourceHashAlgorithm.Sha256);
+
+            var runtimeDir = Path.GetDirectoryName(typeof(object).Assembly.Location)!;
+            var references = new[] { "System.Private.CoreLib.dll", "System.Runtime.dll" }
+                .Select(f => Path.Combine(runtimeDir, f))
+                .Where(File.Exists)
+                .Select(f => (MetadataReference)MetadataReference.CreateFromFile(f));
+
+            using var workspace = ImpactEncWorkspace.Create();
+            var projectId = ProjectId.CreateNewId();
+            var documentId = DocumentId.CreateNewId(projectId);
+            var solution = workspace.CurrentSolution
+                .AddProject(ProjectInfo.Create(
+                    projectId, VersionStamp.Create(), "W", "W", LanguageNames.CSharp,
+                    filePath: Path.Combine(dir, "W.csproj"),
+                    outputFilePath: dll,
+                    compilationOptions: new CSharpCompilationOptions(
+                        OutputKind.DynamicallyLinkedLibrary, optimizationLevel: OptimizationLevel.Debug),
+                    parseOptions: CSharpParseOptions.Default,
+                    metadataReferences: references))
+                .AddDocument(DocumentInfo.Create(
+                    documentId, "W.cs",
+                    loader: TextLoader.From(TextAndVersion.Create(Version(1), VersionStamp.Create(), file)),
+                    filePath: file));
+            solution = solution.WithProjectCompilationOutputInfo(
+                projectId, solution.GetProject(projectId)!.CompilationOutputInfo.WithAssemblyPath(dll));
+
+            var compilation = solution.GetProject(projectId)!.GetCompilationAsync().GetAwaiter().GetResult()!;
+            using (var pe = File.Create(dll))
+            using (var pdb = File.Create(Path.ChangeExtension(dll, ".pdb")))
+            {
+                var emitted = compilation.Emit(pe, pdb, options: new Microsoft.CodeAnalysis.Emit.EmitOptions(
+                    debugInformationFormat: Microsoft.CodeAnalysis.Emit.DebugInformationFormat.PortablePdb));
+                if (!emitted.Success) return;
+            }
+
+            var service = new ImpactHotReloadService(workspace.Services, ImmutableArray.Create("Baseline"));
+            service.StartSessionAsync(solution, CancellationToken.None).GetAwaiter().GetResult();
+            try
+            {
+                var updates = service.GetUpdatesAsync(
+                    solution.WithDocumentText(documentId, Version(2)),
+                    ImmutableDictionary<ProjectId, ImpactHotReloadService.RunningProjectInfo>.Empty,
+                    CancellationToken.None).GetAwaiter().GetResult();
+                if (debug)
+                    Console.Error.WriteLine($"[enc-warmup] {updates.Status}, {updates.ProjectUpdates.Length} update(s)");
+                try
+                {
+                    service.DiscardUpdate();
+                }
+                catch
+                {
+                    /* nothing pending */
+                }
+            }
+            finally
+            {
+                service.EndSession();
+            }
+        }
+        catch (Exception e)
+        {
+            // Purely an optimization: a failed warm-up costs nothing but the time it saved.
+            if (debug) Console.Error.WriteLine($"[enc-warmup] failed: {e.Message}");
+        }
+        finally
+        {
+            try
+            {
+                Directory.Delete(dir, recursive: true);
+            }
+            catch
+            {
+                /* temp dir: best effort */
+            }
+        }
     }
 }

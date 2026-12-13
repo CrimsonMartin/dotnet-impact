@@ -62,6 +62,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   context.subscriptions.push(buildDiags);
   runner.diagnosticsSink = applyDiagnostics;
 
+  const applyReuse = () => {
+    runner!.reusePreviousBuild = vscode.workspace
+      .getConfiguration("dotnetImpact")
+      .get<boolean>("reusePreviousBuild", true);
+  };
+  applyReuse();
   const applyDotnetPath = () =>
     setDotnetPath(vscode.workspace.getConfiguration("dotnetImpact").get<string>("dotnetPath", ""));
   applyDotnetPath();
@@ -74,7 +80,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       context.asAbsolutePath("helper-hotpatch"),
       (m) => output.appendLine(m)
     );
-    void hot
+    sessionsReady = hot
       .prepareRunsettings()
       .catch((e) => {
         output.appendLine(`hot-patch: init error: ${String(e)}`);
@@ -117,6 +123,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   context.subscriptions.push(
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (e.affectsConfiguration("dotnetImpact.dotnetPath")) applyDotnetPath();
+      if (e.affectsConfiguration("dotnetImpact.reusePreviousBuild")) applyReuse();
     })
   );
 
@@ -160,7 +167,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   context.subscriptions.push(controller, statusBar, output);
 
   populateTreeFromCache();
-  void eagerDiscover().then(runStartupChanges); // discover first: the run needs the tree
+  // discover first: the run needs the tree; warm-up last: it yields to both
+  void eagerDiscover().then(runStartupChanges).then(startWarmUp);
+  context.subscriptions.push({ dispose: () => clearTimeout(idleTimer) });
 
   // When C# Dev Kit is present it registers its own test controller over the
   // same projects; staying a default profile there would make the Testing
@@ -356,6 +365,59 @@ async function runStartupChanges(): Promise<void> {
   }
 }
 
+/** Resolves once the session runner / hot patcher are attached to the runner (or not, when disabled). */
+let sessionsReady: Promise<void> = Promise.resolve();
+let warmAbort: AbortController | undefined;
+let idleTimer: NodeJS.Timeout | undefined;
+
+/**
+ * Opt-in (dotnetImpact.warmStart): ready testhosts and hot-patch baselines
+ * before the first save. Background work in every respect — it queues behind
+ * whatever run is already in flight, and any run that arrives aborts it
+ * (executeRun), so a save never waits for more than the one step in progress.
+ * Off by default: warm hosts cost resident memory from the moment the window
+ * opens, whether or not a test ever runs.
+ */
+async function startWarmUp(): Promise<void> {
+  const cfg = vscode.workspace.getConfiguration("dotnetImpact");
+  if (!runner || !cfg.get<boolean>("warmStart", false)) return;
+  await sessionsReady.catch(() => undefined);
+  if (!runner.sessions || !runner.hotpatch || activeRun) return;
+  const abort = new AbortController();
+  warmAbort = abort;
+  const prev = runChain;
+  runChain = (async () => {
+    await prev.catch(() => undefined);
+    if (abort.signal.aborted) return;
+    try {
+      await runner!.warmStart({ maxHosts: cfg.get<number>("warmStartMaxHosts", 4), signal: abort.signal });
+      armIdleRelease();
+    } catch (e) {
+      output.appendLine(`warm start failed: ${String(e)}`);
+    }
+  })();
+  await runChain;
+}
+
+/**
+ * Warm processes are only worth their memory while tests are being run:
+ * after dotnetImpact.idleReleaseMinutes without a run, hand it all back
+ * (session helper, vstest.console, testhosts, delta service + baselines,
+ * warm-coverage fleet). The next save starts cold, exactly like the first
+ * save of a session.
+ */
+function armIdleRelease(): void {
+  clearTimeout(idleTimer);
+  const minutes = vscode.workspace.getConfiguration("dotnetImpact").get<number>("idleReleaseMinutes", 30);
+  if (!(minutes > 0)) return;
+  idleTimer = setTimeout(() => {
+    if (!runner || activeRun || refreshing || mapBuilding) return armIdleRelease();
+    runner.releaseWarmProcesses();
+    (runner.coverageWarm as WarmCoverage | null)?.dispose?.();
+    output.appendLine(`idle for ${minutes} min — warm test processes released; the next run starts cold`);
+  }, minutes * 60_000);
+}
+
 /** Discover all test classes (freshness-skipped, parallel) and refresh the tree. */
 async function eagerDiscover(): Promise<void> {
   if (!runner || !controller) return;
@@ -498,8 +560,11 @@ async function executeRun(
 ): Promise<void> {
   if (!runner || !controller) return;
 
-  // Preempt background work: pause map refresh, supersede the in-flight run.
+  // Preempt background work: pause map refresh, stop a startup warm-up,
+  // supersede the in-flight run.
   refreshAbort?.abort();
+  warmAbort?.abort();
+  clearTimeout(idleTimer);
   if (activeRun) {
     activeRun.ctrl.abort();
     // Carry the superseded run's files into this one so its tests still run.
@@ -520,6 +585,7 @@ async function executeRun(
   })();
   await runChain;
   if (activeRun === mine) activeRun = undefined;
+  armIdleRelease();
 }
 
 async function doRun(
@@ -617,6 +683,8 @@ async function coverageRunHandler(
 ): Promise<void> {
   if (!runner || !controller) return;
   refreshAbort?.abort();
+  warmAbort?.abort();
+  clearTimeout(idleTimer);
   activeRun?.ctrl.abort();
   const ctrl = new AbortController();
   token.onCancellationRequested(() => ctrl.abort());
@@ -630,6 +698,7 @@ async function coverageRunHandler(
   })();
   await runChain;
   if (activeRun === mine) activeRun = undefined;
+  armIdleRelease();
 }
 
 async function doCoverageRun(request: vscode.TestRunRequest, signal: AbortSignal): Promise<void> {
@@ -996,6 +1065,8 @@ async function buildMapWithProgress(
 }
 
 export function deactivate(): void {
+  warmAbort?.abort();
+  clearTimeout(idleTimer);
   runner?.sessions?.dispose(true); // shadow worktree itself persists intentionally
   runner?.mtpSessions?.dispose();
   runner?.hotpatch?.dispose();
