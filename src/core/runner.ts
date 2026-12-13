@@ -958,7 +958,7 @@ export class Runner {
       // A build just loaded fresh baselines into a service that has yet to
       // emit anything: let it warm up now, after the results are in, rather
       // than inside the next save.
-      if (!fastPatched && !fastSkip) void this.hotpatch?.prime();
+      if (!fastPatched) void this.hotpatch?.prime();
     }
 
     return {
@@ -1121,12 +1121,17 @@ export class Runner {
    * why this is off by default; without it the first save does the same work
    * on demand for exactly the projects it needs.
    *
-   * Same proof as the cold first save, per test project; a project whose
-   * closure fails it is left cold and takes the build path. Abort `signal`
-   * to preempt (a save arrived): the project in flight is rolled back,
-   * finished ones stay.
+   * Same proof as the cold first save, per test project. Projects that are
+   * behind their sources (the usual state after a session of hot-patched
+   * edits) get the minimal build first, so the proof can hold; a project
+   * whose closure still fails it is left cold and takes the build path.
+   * Abort `signal` to preempt (a save arrived): a build in flight is killed,
+   * the project in flight is rolled back, finished ones stay. The caller
+   * holds the shadow lock, as for a run.
    */
-  async warmStart(opts: { maxHosts?: number; signal?: AbortSignal } = {}): Promise<WarmStartResult> {
+  async warmStart(
+    opts: { maxHosts?: number; signal?: AbortSignal; /** false: never build, only reuse */ build?: boolean } = {}
+  ): Promise<WarmStartResult> {
     const t0 = Date.now();
     const result: WarmStartResult = { hosts: 0, baselines: 0, ms: 0, cancelled: false, skipped: [] };
     const finish = (): WarmStartResult => {
@@ -1142,7 +1147,9 @@ export class Runner {
       return result;
     };
     if (!this.hotpatch || !this.sessions?.available) return finish();
-    if (!this.shadow) await this.prepare();
+    // Mirror the tree first: stamps are judged against, and a build would
+    // compile, what the shadow holds.
+    await this.prepare();
     // With hosts already up (a run got in first) there is nothing cold to warm.
     if (this.hotpatch.hasLiveHosts()) return finish();
     this.hotpatch.reset(); // no host alive: no epoch to preserve
@@ -1157,15 +1164,50 @@ export class Runner {
     }
     const maxHosts = Math.max(0, opts.maxHosts ?? 4);
     const seenBaselines = new Set<string>();
+    const picked: string[] = [];
+    let planned = 0;
     for (const rel of warmOrder(rels, failing, recentRuns(this.repoRoot))) {
-      if (opts.signal?.aborted) break;
-      const name = this.projectInfoFor(rel)?.name ?? rel;
       const dllCount = this.findTestDlls(rel).length;
       if (dllCount === 0) continue; // never built: nothing to reuse
-      if (result.hosts + dllCount > maxHosts) {
-        result.skipped.push({ project: name, reason: "host limit" });
+      if (planned + dllCount > maxHosts) {
+        result.skipped.push({ project: this.projectInfoFor(rel)?.name ?? rel, reason: "host limit" });
         continue;
       }
+      planned += dllCount;
+      picked.push(rel);
+    }
+
+    // A session usually ends on hot-patched edits: sources newer than the
+    // dlls, so nothing verifies. Bring those projects up to date first — the
+    // same minimal build the first save would have run, moved off the save.
+    // Before any host exists, so nothing holds the dlls it rewrites.
+    if (opts.build !== false) {
+      const stale = picked.filter((rel) => {
+        const info = this.projectInfoFor(rel);
+        return (
+          !!info &&
+          !reusableBuild({
+            repoRoot: this.repoRoot,
+            shadowDir: this.shadow!.dir,
+            projects: referenceClosure(this.projectGraph(), [info]),
+            exemptRel: [],
+            testOutDirs: this.findTestDlls(rel).map((d) => path.dirname(d)),
+          }).ok
+        );
+      });
+      if (stale.length > 0 && !opts.signal?.aborted) {
+        const tBuild = Date.now();
+        const built = await this.minimalBuild(new Set(stale), opts.signal);
+        this.logSink(
+          `warm start: ${stale.length} test project(s) were behind their sources — ` +
+            `${built ? "rebuilt" : "build did not finish"} in ${Date.now() - tBuild} ms`
+        );
+      }
+    }
+
+    for (const rel of picked) {
+      if (opts.signal?.aborted) break;
+      const name = this.projectInfoFor(rel)?.name ?? rel;
       const r = await this.warmOne(rel, opts.signal);
       if (r.ok) {
         result.hosts += r.startedDlls.length;

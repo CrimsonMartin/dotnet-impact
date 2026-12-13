@@ -389,11 +389,16 @@ async function startWarmUp(): Promise<void> {
   runChain = (async () => {
     await prev.catch(() => undefined);
     if (abort.signal.aborted) return;
+    // It may build (projects behind their sources): same lock as a run.
+    const release = await waitForShadowLock(runner!.repoRoot, { signal: abort.signal, waitMs: 10_000 });
+    if (!release) return;
     try {
       await runner!.warmStart({ maxHosts: cfg.get<number>("warmStartMaxHosts", 4), signal: abort.signal });
       armIdleRelease();
     } catch (e) {
       output.appendLine(`warm start failed: ${String(e)}`);
+    } finally {
+      release();
     }
   })();
   await runChain;

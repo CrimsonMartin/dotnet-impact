@@ -196,10 +196,10 @@ class Session {
     assert.equal(built.ok, true, "settling build must succeed");
   }
 
-  /** A save of `changed` that affects both test classes. */
-  async save(changed: string[], signal?: AbortSignal) {
+  /** A save of `changed` that affects both test classes (or just `only`). */
+  async save(changed: string[], signal?: AbortSignal, only?: string[]) {
     const affected: AffectedSet = {
-      classes: ["Demo.CalcTests.CalcTests", "Demo.GreeterTests.GreeterTests"],
+      classes: only ?? ["Demo.CalcTests.CalcTests", "Demo.GreeterTests.GreeterTests"],
       fallbackProjects: [],
       changedFiles: changed,
       classOwners: {
@@ -414,12 +414,24 @@ test("warm start: bounded, cancellable, and never a stale verdict", { timeout: 9
 
     // ---- edits that were only ever hot-patched are not in the dlls ----
     // The session above ended on deltas: Calc.cs is newer than the build.
-    // Nothing may be warmed on dlls that are not the source.
+    // Nothing may be warmed on dlls that are not the source...
     await reopen();
     {
-      const warm = await session.runner.warmStart({ maxHosts: 4 });
+      const warm = await session.runner.warmStart({ maxHosts: 4, build: false });
       assert.equal(warm.hosts, 0, `unbuilt edits must leave the session cold: ${JSON.stringify(warm)}`);
       assert.equal(session.liveHosts(), 0);
+    }
+    // ...so the warm-up builds what is behind first, and then the proof holds.
+    {
+      const warm = await session.runner.warmStart({ maxHosts: 4 });
+      assert.equal(warm.hosts, 2, `the warm-up must catch the build up: ${JSON.stringify(warm)}`);
+      assert.ok(session.logs.some((l) => /warm start: \d+ test project\(s\) were behind their sources — rebuilt/.test(l)));
+      fs.writeFileSync(calc, CALC.replace("x * 2", "x * 9"));
+      const broken = await session.save([CALC_REL]);
+      assert.match(broken.timing, /fastpath=hit/);
+      assert.ok(has(broken.failed, "Doubles") && has(broken.failed, "Still_doubles"), `got [${broken.failed}]`);
+      fs.writeFileSync(calc, CALC);
+      assert.equal((await session.save([CALC_REL])).failed.length, 0);
       await session.settle();
     }
 
@@ -443,10 +455,13 @@ test("warm start: bounded, cancellable, and never a stale verdict", { timeout: 9
     }
 
     // ---- a save preempts the warm-up, at any point ----
-    for (const delayMs of [0, 150, 600]) {
+    for (const delayMs of [0, 150, 600, 1500]) {
       await session.settle();
       await reopen();
       const abort = new AbortController();
+      // Every other round also leaves a build to catch up on, so the abort
+      // lands in the build as well as in the loads and the host starts.
+      if (delayMs !== 150) fs.writeFileSync(calc, CALC.replace("return x * 2;", `return x * 2; // ${delayMs}`));
       const warming = session.runner.warmStart({ maxHosts: 4, signal: abort.signal });
       await new Promise((r) => setTimeout(r, delayMs));
       abort.abort();
@@ -467,12 +482,74 @@ test("warm start: bounded, cancellable, and never a stale verdict", { timeout: 9
     fs.writeFileSync(path.join(root, GREETER_REL), GREETER.replace('"hello "', '"howdy "'));
     session = await Session.open(root);
     {
-      const warm = await session.runner.warmStart({ maxHosts: 4 });
-      assert.equal(warm.hosts, 0, `nothing may be warmed on a changed tree: ${JSON.stringify(warm)}`);
+      const cold = await session.runner.warmStart({ maxHosts: 4, build: false });
+      assert.equal(cold.hosts, 0, `nothing may be warmed on a changed tree: ${JSON.stringify(cold)}`);
       assert.equal(session.liveHosts(), 0);
-      const save = await session.save([GREETER_REL]);
-      assert.ok(has(save.failed, "Greets"), `got [${save.failed}]`);
+      // With the build, the hosts come up on the tree as it is NOW: the
+      // change made while closed is in the dlls, not lost behind a baseline.
+      const warm = await session.runner.warmStart({ maxHosts: 4 });
+      assert.equal(warm.hosts, 2, JSON.stringify(warm));
+      fs.writeFileSync(calc, CALC.replace("return x * 2;", "return x * 2; // unrelated"));
+      const save = await session.save([CALC_REL]);
+      assert.match(save.timing, /fastpath=hit/);
+      assert.ok(has(save.failed, "Greets"), `the change made while closed must be RED, got [${save.failed}]`);
+      assert.ok(!has(save.failed, "Doubles"));
     }
+  } finally {
+    await session.close();
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(cacheDirFor(root), { recursive: true, force: true });
+  }
+});
+
+test("a testhost that starts after a delta never runs the pre-edit dll", { timeout: 900_000 }, async () => {
+  const dotnet = dotnetOrNull();
+  if (!dotnet) return;
+
+  // Two test projects share a library; only one of them has a host when the
+  // library is hot-patched. The other's host would start afterwards, load
+  // the library from disk — the build BEFORE the edit — and report green on
+  // code that no longer exists. (It did: the delta went to one host and the
+  // second project's verdict came from the stale dll.)
+  const root = scaffold();
+  const calc = path.join(root, CALC_REL);
+  const session = await Session.open(root);
+  session.runner.reusePreviousBuild = false; // defaults: this is not about reuse
+  try {
+    await session.firstEverSession(dotnet); // both projects built; ends on a build with both hosted
+    session.runner.sessions!.dispose(true);
+    for (let i = 0; i < 50 && session.liveHosts() > 0; i++) await new Promise((r) => setTimeout(r, 100));
+
+    // Only CalcTests runs: one host, and a build that fans the new Lib.dll
+    // into CalcTests' output dir alone.
+    fs.writeFileSync(calc, CALC.replace("return x * 2;", "return x * 2; // one host"));
+    const one = await session.save([CALC_REL], undefined, ["Demo.CalcTests.CalcTests"]);
+    assert.equal(one.failed.length, 0);
+    assert.equal(session.liveHosts(), 1);
+
+    // Generation 0, GreeterTests has no host and its copy of Lib.dll is the
+    // older build: the save must not be patched into CalcTests' host only.
+    fs.writeFileSync(calc, CALC.replace("x * 2", "x * 3"));
+    const broken = await session.save([CALC_REL]);
+    assert.ok(has(broken.failed, "Doubles") && has(broken.failed, "Still_doubles"),
+      `the project whose host started late must see the edit, got [${broken.failed}] (${broken.timing})`);
+
+    // Deltas committed (generation > 0), then a host goes missing: same rule.
+    fs.writeFileSync(calc, CALC.replace("x * 2", "x * 4"));
+    const patched = await session.save([CALC_REL]);
+    assert.match(patched.timing, /fastpath=hit/);
+    assert.ok(has(patched.failed, "Doubles"));
+    const greeterDll = fs
+      .readdirSync(path.join(cacheDirFor(root), "shadow", "tests", "GreeterTests", "bin", "Debug", "net10.0"))
+      .find((f) => f === "GreeterTests.dll");
+    assert.ok(greeterDll, "shadow layout changed; update this test");
+    await session.runner.sessions!.release(
+      path.join(cacheDirFor(root), "shadow", "tests", "GreeterTests", "bin", "Debug", "net10.0", greeterDll)
+    );
+    fs.writeFileSync(calc, CALC.replace("x * 2", "x * 2 + 0"));
+    const fixed = await session.save([CALC_REL]);
+    assert.match(fixed.timing, /fastpath=off\(cold-testhost\)/, `a missing host past generation 0 must build: ${fixed.logs.join(" | ")}`);
+    assert.equal(fixed.failed.length, 0, `the fix must be green in BOTH projects, got [${fixed.failed}]`);
   } finally {
     await session.close();
     fs.rmSync(root, { recursive: true, force: true });
