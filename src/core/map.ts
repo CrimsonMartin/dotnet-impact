@@ -15,6 +15,13 @@ export interface MapEntry {
    * the field existed (treated as []).
    */
   abstractFiles?: string[];
+  /**
+   * Seeded from another checkout's cache and not provably valid here
+   * (siblings.ts): the row is widened to an over-approximation and counts as
+   * unmapped, so the next map build recomputes it. Rows written by this
+   * checkout never carry it.
+   */
+  seeded?: boolean;
 }
 
 export interface ImpactMapData {
@@ -30,12 +37,28 @@ export class ImpactMap {
   constructor(private readonly repoRoot: string) {
     this.file = path.join(cacheDirFor(repoRoot), "impact-map.json");
     this.data = { version: 1, entries: {} };
+    this.reload();
+  }
+
+  /** Re-read the map from disk (after a seed wrote it); keeps the current rows when there is none. */
+  reload(): void {
     try {
       const loaded = JSON.parse(fs.readFileSync(this.file, "utf8"));
       if (loaded?.version === 1) this.data = loaded;
     } catch {
       /* fresh map */
     }
+    this.inverted = null;
+  }
+
+  /** Classes whose rows were seeded from another checkout and still await a recompute. */
+  seededClasses(): string[] {
+    return Object.keys(this.data.entries).filter((c) => this.data.entries[c].seeded);
+  }
+
+  /** After a complete map build: remaining seeded rows keep their (widened) files, lose the flag. */
+  settleSeeded(): void {
+    for (const e of Object.values(this.data.entries)) if (e.seeded) delete e.seeded;
   }
 
   get classCount(): number {

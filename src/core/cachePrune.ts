@@ -25,7 +25,8 @@ import * as path from "path";
 import { hash as coverageCopyKey } from "./coverageSession";
 import { acquireFileLock, lockFileHeld } from "./lock";
 import { buildProjectGraph } from "./projects";
-import { cacheDirFor, cacheRoot, exec } from "./util";
+import { pruneSharedHelpers } from "./sharedHelpers";
+import { cacheDirFor, cacheRoot, exec, gitCommonDirSync } from "./util";
 
 const fsp = fs.promises;
 
@@ -58,6 +59,9 @@ const BUILD_STATE_FILES = [
   "overlay-manifest.json",
 ];
 
+/** Helper build directories each cache used to hold; now shared under <root>/helpers. */
+const LEGACY_HELPER_DIRS = ["helper-bin", "staticmap-bin", "impactdeltas-bin", "impacthotpatch-bin"];
+
 /** What takes time to relearn; a cache holding any of it is never treated as junk. */
 const LEARNED_STATE = [
   "impact-map.json",
@@ -86,6 +90,12 @@ export interface CacheMeta {
   lastUsed: string;
   createdAt: string;
   extensionVersion: string;
+  /**
+   * The repository's git common directory (resolved): identical for every
+   * worktree of one clone. Lets a new checkout find its siblings' caches
+   * (siblings.ts). Absent in metas written before it existed.
+   */
+  commonDir?: string;
 }
 
 export type PruneReason = "orphaned" | "stale" | "expired" | "unowned" | "budget";
@@ -145,6 +155,8 @@ export interface PruneReport {
   totalAfter: number;
   /** Still over the size budget after everything evictable was evicted. */
   overBudget: boolean;
+  /** Shared helper builds (<root>/helpers) removed as superseded and unused. */
+  helpers?: string[];
   summary: string;
 }
 
@@ -194,10 +206,12 @@ export function recordCacheUse(repoRoot: string, opts: { now?: number; extension
     const version = opts.extensionVersion ?? impactVersion();
     const prev = readCacheMeta(dir);
     const prevMs = prev ? Date.parse(prev.lastUsed) : NaN;
+    const commonDir = gitCommonDirSync(resolved);
     if (
       !prev ||
       prev.repoRoot !== resolved ||
       prev.extensionVersion !== version ||
+      prev.commonDir !== commonDir ||
       !(now - prevMs < TOUCH_MS)
     ) {
       const iso = new Date(now).toISOString();
@@ -207,6 +221,7 @@ export function recordCacheUse(repoRoot: string, opts: { now?: number; extension
         lastUsed: iso,
         createdAt: prev?.createdAt ?? iso,
         extensionVersion: version,
+        ...(commonDir ? { commonDir } : {}),
       };
       const tmp = path.join(dir, `${META_FILE}.${process.pid}.tmp`);
       fs.writeFileSync(tmp, JSON.stringify(meta, null, 2));
@@ -378,7 +393,7 @@ export function probeSource(p: string): "present" | "missing" | "unreachable" {
 }
 
 /** Git directory a shadow worktree is registered in, from its gitfile. */
-function shadowCommonDir(cacheDir: string): string | undefined {
+export function shadowCommonDir(cacheDir: string): string | undefined {
   const shadow = path.join(cacheDir, "shadow");
   let text: string;
   try {
@@ -781,6 +796,12 @@ export async function findUnusedInCache(repoRoot: string): Promise<Array<{ path:
     if (pid !== undefined && pid !== process.pid && !pidAlive(pid)) await note(path.join(cacheDir, f), "input file of a process that has exited");
   }
 
+  // Per-repo helper builds from before the shared, content-addressed ones
+  // (sharedHelpers.ts): nothing reads them any more.
+  for (const f of top) {
+    if (LEGACY_HELPER_DIRS.includes(f)) await note(path.join(cacheDir, f), "per-repo helper build superseded by the shared one");
+  }
+
   // binlogs / complogs of projects that are gone.
   const binlogDir = path.join(cacheDir, "binlogs");
   let logs: string[] = [];
@@ -915,6 +936,7 @@ function summarize(report: Omit<PruneReport, "summary">): string {
     .filter((r) => counts.has(r))
     .map((r) => `${counts.get(r)} ${REASON_LABEL[r]}`);
   if (report.current.items.length > 0) bits.push(`${report.current.items.length} unused in this repo`);
+  if (report.helpers?.length) bits.push(`${report.helpers.length} old helper build${report.helpers.length === 1 ? "" : "s"}`);
   if (bits.length === 0) return "";
   return `cache: ${report.dryRun ? "would free" : "freed"} ${formatBytes(report.freedBytes)} (${bits.join(", ")})`;
 }
@@ -975,6 +997,12 @@ export async function pruneCaches(opts: PruneOptions = {}): Promise<PruneReport 
         log(`cache: could not prune ${a.cache.name}: ${error}`);
       }
     }
+    let helpers: string[] = [];
+    try {
+      helpers = (await pruneSharedHelpers({ dryRun, now })).map((h) => h.name);
+    } catch (e) {
+      log(`cache: could not prune shared helper builds: ${e instanceof Error ? e.message : String(e)}`);
+    }
     const totalBefore = scan.caches.reduce((n, c) => n + c.sizeBytes, 0) + current.freedBytes;
     const freedBytes = actions.reduce((n, a) => n + a.freedBytes, 0) + current.freedBytes;
     const totalAfter = Math.max(0, totalBefore - freedBytes);
@@ -982,6 +1010,7 @@ export async function pruneCaches(opts: PruneOptions = {}): Promise<PruneReport 
     const partial: Omit<PruneReport, "summary"> = {
       dryRun, actions, skipped, current, freedBytes, totalBefore, totalAfter,
       overBudget: budget > 0 && totalAfter > budget,
+      ...(helpers.length ? { helpers } : {}),
     };
     const summary = summarize(partial);
     return { ...partial, summary };
@@ -1046,6 +1075,26 @@ export async function clearRepoCache(
   });
   if (typeof res !== "string") lastTouch.delete(dir);
   return res;
+}
+
+/**
+ * Remove another checkout's whole cache, shadow registration included,
+ * without waiting: the opportunistic orphan sweep (siblings.ts). The caller
+ * has established that the checkout is gone. Busy caches (shadow lock held,
+ * a live process using it) are left alone. Returns bytes freed or a reason.
+ */
+export async function removeOrphanCache(
+  root: string,
+  cacheDir: string,
+  opts: { now?: number } = {}
+): Promise<number | string> {
+  let sizeBytes = 0;
+  try {
+    sizeBytes = await diskUsage(cacheDir);
+  } catch {
+    /* vanished */
+  }
+  return removeCache(root, { dir: cacheDir, sizeBytes } as CacheInfo, "all", { now: opts.now ?? Date.now(), lockWaitMs: 0 });
 }
 
 /** Per-repo usage lines for the output channel and `impact cache status`. */

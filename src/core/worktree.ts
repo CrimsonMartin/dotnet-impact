@@ -31,7 +31,17 @@ export function isOverlaySkippedPath(repoRelative: string): boolean {
  * Ensure a detached git worktree exists for the repo and matches its current HEAD.
  * The worktree lives in the user cache dir, sharing the object store with the real repo.
  */
-export async function ensureShadow(repoRoot: string): Promise<Shadow> {
+export async function ensureShadow(
+  repoRoot: string,
+  opts: {
+    /**
+     * Called once right after a NEW shadow worktree was checked out, before
+     * any overlay or build touches it (siblings.ts seeds it from here).
+     * Errors are the callback's own business; it must not throw.
+     */
+    onCreated?: (dir: string, head: string) => Promise<void>;
+  } = {}
+): Promise<Shadow> {
   const cache = cacheDirFor(repoRoot);
   const dir = path.join(cache, "shadow");
   fs.mkdirSync(cache, { recursive: true });
@@ -45,6 +55,7 @@ export async function ensureShadow(repoRoot: string): Promise<Shadow> {
     if (res.code !== 0) {
       throw new Error(`git worktree add failed: ${res.stderr || res.stdout}`);
     }
+    await opts.onCreated?.(dir, head);
   } else {
     const shadowHead = (await git(dir, ["rev-parse", "HEAD"])).stdout.trim();
     if (shadowHead !== head) {

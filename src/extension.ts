@@ -58,6 +58,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   // selection time. Safe direction only (adds tests, never removes).
   runner.learnedBindingsEnabled =
     vscode.workspace.getConfiguration("dotnetImpact").get<boolean>("learnedBindings", true);
+  // A brand-new checkout (git worktree) starts from a sibling checkout's cache.
+  runner.seedFromSiblings = vscode.workspace.getConfiguration("dotnetImpact").get<boolean>("cache.seedFromSiblings", true);
+  runner.seedBuildOutputs = vscode.workspace.getConfiguration("dotnetImpact").get<boolean>("cache.seedBuildOutputs", true);
 
   // Compiler errors from failed shadow builds become native red squigglies.
   buildDiags = vscode.languages.createDiagnosticCollection("impact");
