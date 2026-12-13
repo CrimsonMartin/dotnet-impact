@@ -114,7 +114,22 @@ export class Runner {
    */
   mtpSessions: import("./mtpSession").MtpSessionRunner | null = null;
   /** Optional hot-patch fast path (method-body edits patch live testhosts). */
-  hotpatch: import("./hotpatch").HotPatcher | null = null;
+  get hotpatch(): import("./hotpatch").HotPatcher | null {
+    return this.hot;
+  }
+  set hotpatch(hot: import("./hotpatch").HotPatcher | null) {
+    this.hot = hot;
+    // An epoch that committed deltas and then ends leaves every live host on
+    // code that is neither on disk nor in any baseline (see HotPatcher.reset).
+    if (hot) hot.releaseHosts = () => this.releaseAllHosts();
+  }
+  private hot: import("./hotpatch").HotPatcher | null = null;
+
+  /** Stop every warm testhost; the next run of a project starts its host from the dlls on disk. */
+  private releaseAllHosts(): void {
+    if (this.sessions?.available) void this.sessions.releaseAll().catch(() => undefined);
+    void this.mtpSessions?.releaseAll().catch(() => undefined);
+  }
   /**
    * Optional warm coverage pipeline for live map refresh (#3): resident
    * dotnet-coverage session + instrumented copies + dedicated warm hosts.

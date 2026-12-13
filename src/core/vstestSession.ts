@@ -463,7 +463,9 @@ export class SessionRunner {
    * rebuild of a shared project fails unless all of them let go.
    */
   async releaseAll(): Promise<void> {
-    for (const dll of [...this.sessionDlls]) await this.release(dll);
+    // All queued at once: a run issued right after this call must find every
+    // release ahead of it on the command chain, not just the first.
+    await Promise.all([...this.sessionDlls].map((dll) => this.release(dll)));
   }
 
   /** `immediate` skips the graceful window — use when the host is exiting. */

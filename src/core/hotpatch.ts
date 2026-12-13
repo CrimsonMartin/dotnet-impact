@@ -103,6 +103,29 @@ export class HotPatcher {
   /** Bumped by reset(): a load answered after a reset belongs to a dead epoch. */
   private epoch = 0;
 
+  /** Identifies the current delta epoch; changes whenever reset() ends one. */
+  get epochId(): number {
+    return this.epoch;
+  }
+
+  /**
+   * Stops the live testhosts. Called by reset() when the epoch it ends had
+   * committed deltas; the runner points this at its session runners.
+   */
+  releaseHosts: () => void = () => undefined;
+
+  /**
+   * A live testhost that does not hold every delta of this epoch — one that
+   * registered after a delta went out, i.e. loaded the pre-delta dlls from
+   * disk — or undefined when all of them do. Tests that ran in such a host
+   * ran old code.
+   */
+  unpatchedHost(): string | undefined {
+    if (this.gen === 0) return undefined;
+    const late = this.liveHosts().find((h) => (this.hostGen.get(h.pidFile) ?? 0) < this.gen);
+    return late ? `testhost ${path.basename(late.pidFile)} started` : undefined;
+  }
+
   /** Delta generations committed since the last build/reset (0 = hosts run what is on disk). */
   get generation(): number {
     return this.gen;
@@ -167,13 +190,31 @@ export class HotPatcher {
     return { ok: true };
   }
 
-  /** Drop all delta state; call after any real build (baselines went stale). */
+  /**
+   * Drop all delta state; call after any real build (baselines went stale).
+   *
+   * Every caller reloads baselines from the dlls on disk afterwards, and
+   * generation 0 means "the hosts run what is on disk". That is only true of
+   * hosts that never took a delta. Once this epoch has committed one, a host
+   * that outlives the reset — any host outside the closure of the build that
+   * caused it — still runs baseline + deltas while its dlls, and the baseline
+   * about to be reloaded from them, are the build BEFORE those deltas: the
+   * next delta would be computed against code it is not running. Which hosts
+   * those are is not recorded per project, so all of them go; each restarts
+   * from disk on its next run, where the stamps (sources newer than the
+   * dlls) send it through a build.
+   */
   reset(): void {
+    const patched = this.gen > 0;
     this.epoch++;
     this.loaded.clear();
     this.gen = 0;
     this.hostGen.clear();
     if (this.proc && this.ready) this.send({ id: this.nextId++, cmd: "reset" });
+    if (patched) {
+      this.log("hotpatch: delta epoch ended — releasing the testhosts that held its patches");
+      this.releaseHosts();
+    }
   }
 
   /**
