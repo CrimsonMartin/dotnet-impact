@@ -99,18 +99,16 @@ export class SessionRunner {
   private async findVstestConsole(): Promise<string | undefined> {
     const res = await exec("dotnet", ["--list-sdks"], this.repoRoot);
     // lines like: "10.0.400 [/home/user/.dotnet/sdk]"
-    // Newest SDK whose vstest.console still has test sessions; failing that,
-    // the newest one (start() then swaps in a NuGet-restored vstest.console).
-    let best: { version: string; p: string; sessions: boolean } | undefined;
+    // The newest SDK's. When it has no test sessions, start() swaps in a
+    // NuGet-restored vstest.console instead of an older installed SDK's:
+    // those cannot read the runtimeconfig.dev.json a .NET 11 SDK build writes.
+    let best: { version: string; p: string } | undefined;
     for (const line of res.stdout.split(/\r?\n/)) {
       const m = line.match(/^(\d+\.\d+\.\d+[^ ]*) \[(.+)\]$/);
       if (!m) continue;
       const p = path.join(m[2], m[1], "vstest.console.dll");
       if (!fs.existsSync(p)) continue;
-      const sessions = vstestSupportsSessions(p);
-      if (!best || (sessions !== best.sessions ? sessions : compareVersions(m[1], best.version) > 0)) {
-        best = { version: m[1], p, sessions };
-      }
+      if (!best || compareVersions(m[1], best.version) > 0) best = { version: m[1], p };
     }
     return best?.p;
   }
