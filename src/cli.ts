@@ -7,6 +7,7 @@
  *   impact affected [file ...] [--base <ref>] [--staged] [--format lines|json]
  *   impact run [file ...] [--base <ref>] [--staged] [--ci]         run affected tests
  *   impact status
+ *   impact cache <status|prune|clear> [--dry-run]                  cache usage / cleanup (core/cacheCli.ts)
  *
  * Selection (CLI-only; the extension keeps its own save-driven path):
  *   file args     exactly those files — lint-staged / pre-commit pass staged
@@ -32,6 +33,8 @@
  */
 import * as os from "os";
 import * as path from "path";
+import { runCacheCommand } from "./core/cacheCli";
+import { recordCacheUse, releaseCacheUse } from "./core/cachePrune";
 import { cliChangedFiles } from "./core/changeset";
 import { parseCliArgs, validateCommandArgs } from "./core/cliArgs";
 import { acquireShadowLock } from "./core/lock";
@@ -41,7 +44,8 @@ import { git } from "./core/util";
 const USAGE =
   "usage: impact <build-map|affected|run|status> [file ...] " +
   "[--base <ref>] [--staged] [--refresh] [--parallel <n>] " +
-  "[--if-missing] [--format lines|json] [--ci]";
+  "[--if-missing] [--format lines|json] [--ci]\n" +
+  "       impact cache <status|prune|clear> [--dry-run] [--stale-days <n>] [--max-size-gb <n>]";
 
 async function findRepoRoot(cwd: string): Promise<string> {
   const res = await git(cwd, ["rev-parse", "--show-toplevel"]);
@@ -57,7 +61,13 @@ async function main(): Promise<number> {
     console.error(USAGE);
     return 2;
   }
+  if (parsed.command === "cache") {
+    return runCacheCommand(parsed, await findRepoRoot(process.cwd()).catch(() => undefined));
+  }
   const repoRoot = await findRepoRoot(process.cwd());
+  // Owner + last-used for the cache pruner; this process counts as a user until it exits.
+  recordCacheUse(repoRoot);
+  process.on("exit", () => releaseCacheUse(repoRoot));
   const runner = new Runner(repoRoot);
   const base = parsed.flags.get("--base") as string | undefined;
   const staged = parsed.flags.has("--staged");

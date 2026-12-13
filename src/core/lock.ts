@@ -48,7 +48,26 @@ export async function acquireShadowLock(
 ): Promise<(() => void) | null> {
   const dir = cacheDirFor(repoRoot);
   fs.mkdirSync(dir, { recursive: true });
-  const file = path.join(dir, "shadow.lock");
+  return acquireFileLock(path.join(dir, "shadow.lock"), waitMs);
+}
+
+/** True when `file` is a lock held by a live process (this one included). Read-only probe. */
+export function lockFileHeld(file: string): boolean {
+  return fs.existsSync(file) && !isStale(file);
+}
+
+/**
+ * The pid-file lock behind acquireShadowLock, for an explicit lock file (the
+ * cache pruner locks cache directories it knows only by path). The parent
+ * directory must exist. `exclusive` turns off in-process re-entrancy: a lock
+ * this process already holds counts as busy, for callers that must not run
+ * while one of their own shadow phases is in flight (deleting the cache).
+ */
+export async function acquireFileLock(
+  file: string,
+  waitMs = 10_000,
+  opts: { exclusive?: boolean } = {}
+): Promise<(() => void) | null> {
   const deadline = Date.now() + waitMs;
   const enter = (): (() => void) => {
     ownDepth.set(file, (ownDepth.get(file) ?? 0) + 1);
@@ -77,7 +96,7 @@ export async function acquireShadowLock(
       return enter();
     } catch {
       try {
-        if (Number(fs.readFileSync(file, "utf8")) === process.pid) return enter();
+        if (!opts.exclusive && Number(fs.readFileSync(file, "utf8")) === process.pid) return enter();
       } catch {
         /* raced with a release; fall through and retry */
       }
