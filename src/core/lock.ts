@@ -1,5 +1,4 @@
 import * as fs from "fs";
-import * as os from "os";
 import * as path from "path";
 import { cacheDirFor } from "./util";
 
@@ -8,12 +7,6 @@ const STALE_MS = 15 * 60 * 1000;
 
 function isStale(file: string): boolean {
   try {
-    // A lock written before the last boot belongs to a process that no
-    // longer exists, whatever now runs under its pid (pids recycle across
-    // reboots; a sleeping laptop's lock would otherwise block until that
-    // unrelated process exits).
-    const bootMs = Date.now() - os.uptime() * 1000;
-    if (fs.statSync(file).mtimeMs < bootMs - 60_000) return true;
     // Pid liveness first: a legitimately long-running holder (cold build-map
     // on a large repo) must never lose its lock to an age cutoff.
     const pid = Number(fs.readFileSync(file, "utf8"));

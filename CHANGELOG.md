@@ -17,7 +17,7 @@
 - CLI: `--timeout <s>` aborts a run, kills its build/test processes and
   reports not verified. `--wait-lock <s>` sets how long to wait for another
   impact process. SIGINT/SIGTERM kill the child processes and release the
-  shadow lock. A lock left from before a reboot no longer blocks.
+  shadow lock.
 - CLI: `impact doctor` shows why a run was not verified: map, base
   detection, lock holder, dotnet and session support. `IMPACT_DOTNET` sets
   the dotnet path.

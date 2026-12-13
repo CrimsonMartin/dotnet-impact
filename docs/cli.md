@@ -199,7 +199,7 @@ extension's shadow phases) holds the shadow worktree. When the wait expires,
 the result is `not-verified`/`lock-busy`. Several agents in one repository
 should pass a `--wait-lock` close to their `--timeout`, so their runs queue up
 instead of skipping. The lock can't block forever, because it is reclaimed at
-once if its holder's pid is dead, if it was written before the last boot, or,
+once if its holder's pid is dead, or,
 for a pid that can't be probed, after 15 minutes.
 
 SIGINT and SIGTERM behave like a timeout (`reason: "interrupted"`) and exit
