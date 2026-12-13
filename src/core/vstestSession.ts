@@ -11,6 +11,9 @@ interface HelperTest {
   outcome: "passed" | "failed" | "skipped";
   durationMs: number;
   message?: string;
+  /** ErrorMessage alone (newer helpers); `message` is message + stack. */
+  error?: string | null;
+  stack?: string | null;
 }
 
 export interface SessionRunResult {
@@ -363,7 +366,11 @@ export class SessionRunner {
         method: t.display || t.fqn,
         passed: t.outcome === "passed",
         skipped: t.outcome === "skipped",
-        message: t.message ?? undefined,
+        // Same split as a TRX (message, stack trace separately) when the
+        // helper sends the parts: outcomes, and the CLI report built from
+        // them, are then identical whichever runner produced them.
+        message: t.error !== undefined || t.stack !== undefined ? t.error ?? undefined : t.message ?? undefined,
+        stackTrace: t.stack ?? undefined,
         durationMs: t.durationMs,
       }));
       return {

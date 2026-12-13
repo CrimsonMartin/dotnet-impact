@@ -23,6 +23,16 @@ export function setDotnetPath(p: string | undefined): void {
  */
 export function resolveDotnet(): string {
   if (dotnetOverride) return dotnetOverride;
+  return locateDotnet() ?? "dotnet"; // let the spawn fail with a clear ENOENT message
+}
+
+/**
+ * Like resolveDotnet, but undefined when no dotnet executable exists anywhere
+ * it looks ("dotnet" when found on PATH). An explicit override is returned
+ * only if it exists.
+ */
+export function locateDotnet(): string | undefined {
+  if (dotnetOverride) return fs.existsSync(dotnetOverride) ? dotnetOverride : undefined;
   const exe = process.platform === "win32" ? "dotnet.exe" : "dotnet";
   for (const dir of (process.env.PATH ?? "").split(path.delimiter)) {
     if (dir && fs.existsSync(path.join(dir, exe))) return "dotnet";
@@ -39,7 +49,7 @@ export function resolveDotnet(): string {
   for (const c of candidates) {
     if (c && fs.existsSync(c)) return c;
   }
-  return "dotnet"; // let the spawn fail with a clear ENOENT message
+  return undefined;
 }
 
 export function exec(

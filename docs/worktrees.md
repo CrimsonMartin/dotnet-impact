@@ -173,4 +173,11 @@ every shadow, seeded or not. It is not enabled:
   fan-out now replaces files too, but Windows `CopyFile` semantics on hard
   links were not verified.
 
-<!-- HARDLINK MEASUREMENTS -->
+Measured on the real repository (clean solution build, same filesystem as
+`~/.nuget/packages`, Linux): `bin/obj` took 5,137 MB beyond the package
+cache with plain copies and 479 MB with
+`-p:CreateHardLinksForCopyLocalIfPossible=true` (2,074 hard-linked files);
+the build took 57 s vs 48 s. The saving is large, so it is worth enabling
+once the hazards above are closed, for example by hard-linking only NuGet
+assets (items with `NuGetPackageId` metadata) through a target Impact injects
+into shadow builds, and by verifying Windows semantics.
