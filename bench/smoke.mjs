@@ -5,6 +5,8 @@
 //   * either bench erroring out, or an edit / save that does not pass
 //   * fast-path hits dropping (every steady edit must be hot-patched)
 //   * an unchanged tree triggering a build or a static-map recompute
+//   * steady `impact run` calls through `impact serve` missing the fast path
+//     (bench/cli.mjs: a fresh CLI process per call, like an agent)
 //   * a warm reopen (nothing changed while closed) starting a dotnet process,
 //     rebuilding the map, or reporting phantom changes before it is ready
 //
@@ -164,6 +166,30 @@ try {
         const ready = Math.round(median(steady.map((s) => s.ready_ms)));
         check(`warm reopen ready (median) within ${BUDGET.ready_ms} ms`, ready < BUDGET.ready_ms, `${ready} ms`);
       }
+    }
+
+    // ---- cli.mjs: `impact run` through `impact serve` (fresh CLI process per call) ----
+    const cliOut = path.join(outDir, "cli.json");
+    fs.rmSync(cliOut, { force: true });
+    if (step("cli.mjs (impact serve)", "cli.mjs", ["--root", fixture, "--ext", ext, "--edits", String(edits), "--out", cliOut])) {
+      const cli = readJson(cliOut);
+      check("cli.mjs wrote results", cli);
+      check(
+        `serve: all ${edits} steady daemon runs take the fast path`,
+        cli?.steady?.fastpath_hits === edits,
+        `${cli?.steady?.fastpath_hits}/${edits} hits`
+      );
+      check(
+        `serve: steady daemon run median within ${BUDGET.edit_cycle_ms} ms`,
+        cli?.steady?.median_ms > 0 && cli.steady.median_ms < BUDGET.edit_cycle_ms,
+        `${cli?.steady?.median_ms} ms`
+      );
+      check(
+        "serve: rude edit falls back to a build and passes",
+        cli?.runs?.d_daemon_rude_edit?.code === 0 && cli.runs.d_daemon_rude_edit.fastPath !== "hit",
+        JSON.stringify(cli?.runs?.d_daemon_rude_edit)
+      );
+      check("serve: daemon stopped afterwards", cli?.stopped === true);
     }
   }
 } finally {

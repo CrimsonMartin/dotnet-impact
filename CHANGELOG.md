@@ -2,6 +2,48 @@
 
 ## Unreleased
 
+- `impact serve`: a per-repo daemon that keeps the extension's warm
+  machinery (vstest/MTP test sessions, the hot-patch delta service) alive
+  between CLI calls. While it runs, `impact run` hands the run to it and
+  prints the same report and exit code it would have produced itself; a
+  method-body edit then comes back in a few hundred milliseconds instead of
+  a build plus `dotnet test`. `impact serve --detach` starts it in the
+  background, `--status` shows its resident memory, `--stop` ends it, and it
+  exits by itself after 15 idle minutes (`--idle-minutes`). Nothing starts a
+  daemon unless asked: `impact serve`, or `impact run --daemon` /
+  `IMPACT_DAEMON=1` to start one on demand. `--no-daemon` /
+  `IMPACT_NO_DAEMON=1` bypass it. See docs/serve.md.
+- CLI run reports list failures in a stable order, and failures from warm
+  test sessions carry the message and stack trace separately, as `dotnet
+  test` reports them (the stack trace also gives the Test Explorer a
+  failure location for session runs now).
+- CLI: `impact run` has an exit code for "not verified". 0 = verified pass or
+  nothing affected, 1 = tests or build failed, 2 = usage, 3 = tests did not
+  run (no map, shadow busy, timeout, no dotnet, no commits, a `--base` that
+  can't be diffed, internal error), under the new `--strict` flag.
+  **Changed:** `--ci` is now an alias of `--strict`, so a missing map or a
+  busy shadow exits 3 instead of 1. Under `--strict` internal errors exit 3
+  instead of 1. Without it nothing changes for hooks: a not-verified run
+  warns and exits 0.
+- CLI: `impact run --format json` prints one JSON report (status, counts,
+  failing tests with file:line, build errors, the selection). The default
+  text output now lists failing tests with file:line and is a single line on
+  success. Progress goes to stderr.
+- CLI: `--timeout <s>` aborts a run, kills its build/test processes and
+  reports not verified. `--wait-lock <s>` sets how long to wait for another
+  impact process. SIGINT/SIGTERM kill the child processes and release the
+  shadow lock.
+- CLI: `impact doctor` shows why a run was not verified: map, base
+  detection, lock holder, dotnet and session support. `IMPACT_DOTNET` sets
+  the dotnet path.
+- CLI fixes: in a shallow clone without the merge base, `--base` no longer
+  quietly selects only uncommitted files (and passes). The run now reports
+  not verified. `build-map` in a repository without commits says so. File
+  arguments outside the repository are ignored. A git checkout killed
+  mid-run no longer breaks the next run.
+- The README's claim that the CLI default uses only the dirty tree was wrong:
+  it uses the branch's committed changes since the auto-detected base plus
+  the dirty tree. The CLI reference moved to `docs/cli.md`.
 - Fix (stale green): a library rebuilt for one test project was copied only
   into the output dirs of the test projects in that run. Another test project
   sharing the library kept its older copy, and a later run of that project
