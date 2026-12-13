@@ -111,6 +111,13 @@ export class HotPatcher {
   /** Bumped by reset(): a load answered after a reset belongs to a dead epoch. */
   private epoch = 0;
 
+  /**
+   * What the dlls on disk and the live hosts were made from (maintained by
+   * the Runner, see its builtSources). Kept here because it has to live
+   * exactly as long as the warm state it describes.
+   */
+  readonly sources: HostSources = { built: new Map(), patched: new Map(), patchedEpoch: -1 };
+
   /** Identifies the current delta epoch; changes whenever reset() ends one. */
   get epochId(): number {
     return this.epoch;
@@ -324,7 +331,18 @@ export class HotPatcher {
       const b = binlogs[toRepoRelative(this.repoRoot, csprojAbs)];
       return !!b && fs.existsSync(b);
     };
-    const { exemptAbs, loadAlsoAbs } = apiGuardExemptFor(graph, [...byProject.keys()], hasBaseline);
+    const guard = apiGuardExemptFor(graph, [...byProject.keys()], hasBaseline);
+    const loadAlsoAbs = guard.loadAlsoAbs;
+    // Having every dependent in the session is not enough to let a changed
+    // public signature through: the engine only re-emits code in documents
+    // that changed. A library method that gains a defaulted parameter, saved
+    // on its own, leaves every caller on the old signature ("Attempted to
+    // invoke a deleted method implementation"), and a changed default stays
+    // inlined at its old value. The exemption is for the cross-project save
+    // it was made for — the library AND code of a dependent in one save;
+    // a library saved alone keeps the guard, and the build path rebuilds its
+    // dependents.
+    const exemptAbs = guard.exemptAbs.filter((owner) => savedWithDependent(graph, owner, [...byProject.keys()]));
 
     const tLoad = Date.now();
     // Load owners + dependents on demand (once per epoch). Mid-epoch loads
@@ -927,6 +945,32 @@ export function apiGuardExemptFor(
     if (allCovered) exemptAbs.push(owner);
   }
   return { exemptAbs, loadAlsoAbs: [...loadAlso] };
+}
+
+/** Does the save that changes `ownerAbs` also change a project that (transitively) references it? */
+export function savedWithDependent(graph: ProjectGraph, ownerAbs: string, savedOwnersAbs: string[]): boolean {
+  const normKey = (p: string): string => path.resolve(p).toLowerCase();
+  const saved = new Set(savedOwnersAbs.map(normKey));
+  const seen = new Set<string>([normKey(ownerAbs)]);
+  const queue = [normKey(ownerAbs)];
+  while (queue.length > 0) {
+    for (const parentKey of graph.referencedBy.get(queue.shift()!) ?? []) {
+      if (seen.has(parentKey)) continue;
+      if (saved.has(parentKey)) return true;
+      seen.add(parentKey);
+      queue.push(parentKey);
+    }
+  }
+  return false;
+}
+
+export interface HostSources {
+  /** Per project (repo-relative csproj): source file -> "mtime:size" its dll on disk was built from. */
+  built: Map<string, Map<string, string>>;
+  /** Files hot-patched since: file -> the "mtime:size" the live hosts hold. */
+  patched: Map<string, string>;
+  /** The delta epoch `patched` belongs to; any other epoch makes it void. */
+  patchedEpoch: number;
 }
 
 export interface DeltaReply {

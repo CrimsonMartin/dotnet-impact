@@ -75,6 +75,16 @@
   compile, and the tests ran the previous edit. A build in flight is now
   allowed to finish; the newer save waits for it (at most the rest of one
   project's build) instead of racing it.
+- Fix: an API change in a library that existing callers still compile
+  against but no longer bind to (a public method gains a defaulted
+  parameter) rebuilt only the library; the unchanged test projects failed
+  with `MissingMethodException`, or, hot-patched, with "Attempted to invoke
+  a deleted method implementation". A changed default value or constant
+  stayed inlined in the callers at its old value. A project is now rebuilt
+  when the API surface of a project it references (its reference assembly)
+  is not the one it was last compiled against, and a library whose public
+  signature changed is hot-patched only together with a dependent's code,
+  never on its own.
 - Fix: a build of one part of the solution reset the hot-patch state while
   testhosts outside that build still held earlier patches; the next patch for
   them was computed against a baseline they were not running

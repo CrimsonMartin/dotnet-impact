@@ -1,3 +1,4 @@
+import * as crypto from "crypto";
 import * as fs from "fs";
 import * as path from "path";
 import { BuildDiagnostic, mapShadowToRepo, parseMsbuildOutput } from "./buildDiagnostics";
@@ -786,12 +787,26 @@ export class Runner {
   // a fast path, every file in the closure of the run's test projects that
   // differs from that record joins the delta, named by the caller or not.
 
+  // The record describes the warm state, so it lives where that state lives:
+  // on the HotPatcher, which several Runners may share (`impact serve` makes
+  // one per job). Without a patcher there is no fast path to protect and a
+  // record of this Runner's own is enough for selection.
+  private readonly ownSources: import("./hotpatch").HostSources = {
+    built: new Map(),
+    patched: new Map(),
+    patchedEpoch: -1,
+  };
+  private get sources(): import("./hotpatch").HostSources {
+    return this.hot?.sources ?? this.ownSources;
+  }
   /** Per project (repo-relative csproj): source file -> "mtime:size" its dll on disk was built from. */
-  private readonly builtSources = new Map<string, Map<string, string>>();
+  private get builtSources(): Map<string, Map<string, string>> {
+    return this.sources.built;
+  }
   /** Files hot-patched this epoch: file -> the "mtime:size" the live hosts now hold. */
-  private readonly patchedSources = new Map<string, string>();
-  /** The delta epoch `patchedSources` belongs to; any other epoch makes it void. */
-  private patchedEpoch = -1;
+  private get patchedSources(): Map<string, string> {
+    return this.sources.patched;
+  }
   /** One directory walk per project per sync: selection, the fast path and the build all read it. */
   private readonly fingerprintMemo = new Map<string, Map<string, string>>();
 
@@ -845,8 +860,8 @@ export class Runner {
   /** After a fast-path hit: the live hosts now hold these files as they are on disk. */
   private recordPatchedSources(files: string[]): void {
     const epoch = this.hot?.epochId ?? -1;
-    if (this.patchedEpoch !== epoch) this.patchedSources.clear();
-    this.patchedEpoch = epoch;
+    if (this.sources.patchedEpoch !== epoch) this.patchedSources.clear();
+    this.sources.patchedEpoch = epoch;
     const graph = this.projectGraph();
     for (const file of files) {
       const owner = projectForFile(graph, path.join(this.repoRoot, file));
@@ -865,7 +880,7 @@ export class Runner {
    */
   unaccountedChanges(testRels: Iterable<string>): { files: string[]; unverified?: string } {
     const patched =
-      this.hot && this.patchedEpoch === this.hot.epochId ? this.patchedSources : new Map<string, string>();
+      this.hot && this.sources.patchedEpoch === this.hot.epochId ? this.patchedSources : new Map<string, string>();
     const files: string[] = [];
     let unverified: string | undefined;
     for (const info of this.projectsFeeding(testRels)) {
@@ -1005,20 +1020,53 @@ export class Runner {
       addWithDeps(info);
     }
 
-    // Changed = own-source stamp differs from the last successful build's.
-    const changed: ProjectInfo[] = [];
+    // A project needs building when its own sources changed since its last
+    // successful build, OR when the API surface of a project it references is
+    // not the one it was last compiled against. The second half is what a
+    // build without BuildProjectReferences otherwise loses: a library gains a
+    // defaulted parameter, only the library is recompiled, and the unchanged
+    // test project still calls the old signature (MissingMethodException: red
+    // on correct code). Which surface each project was compiled against is
+    // recorded per reference, so an aborted or failed run cannot lose it.
+    const refStampsPath = path.join(cacheDirFor(this.repoRoot), "ref-stamps.json");
+    let refStamps: Record<string, Record<string, string>> = {};
+    try {
+      refStamps = JSON.parse(fs.readFileSync(refStampsPath, "utf8"));
+    } catch {
+      /* fresh: every project builds once and records what it saw */
+    }
     const newStamps: Record<string, string> = {};
     for (const info of relevant.values()) {
-      const rel = toRepoRelative(this.repoRoot, info.csproj);
-      const stamp = sourceStamp(info.dir);
-      newStamps[rel] = stamp;
-      if (stamps[rel] !== stamp) changed.push(info);
+      newStamps[toRepoRelative(this.repoRoot, info.csproj)] = sourceStamp(info.dir);
     }
+    // Read once per project, and again after this run builds it.
+    const surfaces = new Map<string, string>();
+    const referenceSurfaces = (info: ProjectInfo): Record<string, string> => {
+      const seen: Record<string, string> = {};
+      for (const ref of info.references) {
+        const dep = graph.projects.get(path.resolve(ref).toLowerCase());
+        if (!dep) continue;
+        const depRel = toRepoRelative(this.repoRoot, dep.csproj);
+        if (!surfaces.has(depRel)) surfaces.set(depRel, this.apiSurface(dep));
+        seen[depRel] = surfaces.get(depRel)!;
+      }
+      return seen;
+    };
+    const needsBuild = (info: ProjectInfo): boolean => {
+      const rel = toRepoRelative(this.repoRoot, info.csproj);
+      if (stamps[rel] !== newStamps[rel]) return true;
+      const compiledAgainst = refStamps[rel];
+      if (!compiledAgainst) return true;
+      const now = referenceSurfaces(info);
+      return Object.keys(now).some((dep) => compiledAgainst[dep] !== now[dep]);
+    };
     // Nothing to compile does not mean nothing to do: a library this run's
     // test projects share may have been rebuilt for some OTHER test project.
-    if (changed.length === 0) return this.refreshDependencyCopies(testRels, false);
+    if (![...relevant.values()].some(needsBuild)) return this.refreshDependencyCopies(testRels, false);
 
-    // Dependency order (referenced before referencing).
+    // Dependency order (referenced before referencing), over the whole
+    // closure: whether a dependent needs building is only known once the
+    // projects it references have been built.
     const order: ProjectInfo[] = [];
     const visiting = new Set<string>();
     const visit = (info: ProjectInfo) => {
@@ -1027,11 +1075,11 @@ export class Runner {
       visiting.add(key);
       for (const ref of info.references) {
         const dep = graph.projects.get(path.resolve(ref).toLowerCase());
-        if (dep && changed.includes(dep)) visit(dep);
+        if (dep) visit(dep);
       }
       order.push(info);
     };
-    for (const info of changed) visit(info);
+    for (const info of relevant.values()) visit(info);
 
     const binlogDir = path.join(cacheDirFor(this.repoRoot), "binlogs");
     fs.mkdirSync(binlogDir, { recursive: true });
@@ -1055,7 +1103,9 @@ export class Runner {
     const built: Array<{ info: ProjectInfo; relKey: string; binlog: string }> = [];
     for (const info of order) {
       if (signal?.aborted) return false;
+      if (!needsBuild(info)) continue;
       const relKey = toRepoRelative(this.repoRoot, info.csproj);
+      const surfacesSeen = referenceSurfaces(info); // what this compile is about to reference
       // The binlog is the hot-patch baseline material for this project.
       const binlog = path.join(binlogDir, info.name + ".binlog");
       const res = this.msbuildImpl
@@ -1101,6 +1151,8 @@ export class Runner {
       } else {
         delete stamps[relKey];
       }
+      refStamps[relKey] = surfacesSeen;
+      surfaces.delete(relKey);
       built.push({ info, relKey, binlog });
     }
 
@@ -1153,7 +1205,58 @@ export class Runner {
 
     fs.mkdirSync(path.dirname(stampsPath), { recursive: true });
     fs.writeFileSync(stampsPath, JSON.stringify(stamps));
+    fs.writeFileSync(refStampsPath, JSON.stringify(refStamps));
     return true;
+  }
+
+  /**
+   * A token for the API surface of a project's current build: the content of
+   * its reference assembly (obj/.../ref/X.dll), which the compiler rewrites
+   * only when something visible to dependents changed — a body edit leaves
+   * it byte-identical. A project that produces none (ProduceReferenceAssembly
+   * off) answers with its implementation dll's size and mtime instead: every
+   * recompile then counts as a surface change, which only costs its
+   * dependents an incremental build.
+   */
+  private apiSurface(info: ProjectInfo): string {
+    const objDir = path.join(this.shadowPath(info.dir), "obj");
+    const name = `${info.assemblyName.toLowerCase()}.dll`;
+    const refs: string[] = [];
+    const walk = (dir: string, depth: number) => {
+      if (depth > 5) return;
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const e of entries) {
+        const p = path.join(dir, e.name);
+        if (e.isDirectory()) walk(p, depth + 1);
+        else if (e.name.toLowerCase() === name && path.basename(dir).toLowerCase() === "ref") refs.push(p);
+      }
+    };
+    walk(objDir, 0);
+    const hash = crypto.createHash("sha1");
+    if (refs.length > 0) {
+      for (const f of refs.sort()) {
+        try {
+          hash.update(f).update(fs.readFileSync(f));
+        } catch {
+          hash.update(`${f}:unreadable:${Date.now()}`);
+        }
+      }
+      return `ref:${hash.digest("hex")}`;
+    }
+    const parts = findBuiltDlls(this.shadow!.dir, info, this.repoRoot).map((dll) => {
+      try {
+        const st = fs.statSync(dll);
+        return `${dll}:${st.size}:${st.mtimeMs}`;
+      } catch {
+        return `${dll}:missing`;
+      }
+    });
+    return `impl:${parts.join("|") || "unbuilt"}`;
   }
 
   /**
