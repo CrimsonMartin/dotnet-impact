@@ -345,8 +345,26 @@ async function runCommand(
   return interruptedBy ? SIGNAL_EXIT[interruptedBy] : code;
 }
 
+/** The version of the package this CLI ships in (the npm package or the extension). */
+function cliVersion(): string {
+  try {
+    const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "package.json"), "utf8")) as { version?: string };
+    return pkg.version ?? "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
 async function main(): Promise<number> {
   const argv = process.argv.slice(2);
+  if (argv.length === 1 && (argv[0] === "--version" || argv[0] === "-v" || argv[0] === "version")) {
+    await writeOut(`${cliVersion()}\n`);
+    return 0;
+  }
+  if (argv.length === 1 && (argv[0] === "--help" || argv[0] === "-h" || argv[0] === "help")) {
+    await writeOut(`${USAGE}\n`);
+    return 0;
+  }
   const extra = extraCommand(argv); // init, hook (core/cliExtra.ts)
   if (extra) return extra;
   const parsed = parseCliArgs(argv);

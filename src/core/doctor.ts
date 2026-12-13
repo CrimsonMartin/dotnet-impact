@@ -231,7 +231,7 @@ export function renderDoctor(r: DoctorReport): string {
     "map",
     r.map.present
       ? `${r.map.classes} test classes, ${age(r.map.ageSeconds)}`
-      : "none — run `impact build-map` (runs report not-verified until then)"
+      : "none — the first `impact run` builds it (or run `impact build-map`)"
   );
   if (r.projects) row("projects", `${r.projects.total} (${r.projects.test} test projects)`);
   if (r.repoRoot) {
