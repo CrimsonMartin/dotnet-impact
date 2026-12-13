@@ -324,7 +324,7 @@ for (const p of slnProjects) {
   for (let i = 0; i < 32; i++) { g += (Math.abs(h) % 16).toString(16); h = (h * 33 + 7) | 0; }
   const guid = g.toUpperCase().replace(/(.{8})(.{4})(.{4})(.{4})(.{12})/, "$1-$2-$3-$4-$5");
   projLines.push(`Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "${name}", "${p}", "{${guid}}"\nEndProject`);
-  cfgLines.push(`\t\t${guid}.Debug|Any CPU.ActiveCfg = Debug|Any CPU`, `\t\t${guid}.Debug|Any CPU.Build.0 = Debug|Any CPU`);
+  cfgLines.push(`\t\t{${guid}}.Debug|Any CPU.ActiveCfg = Debug|Any CPU`, `\t\t{${guid}}.Debug|Any CPU.Build.0 = Debug|Any CPU`);
 }
 write("Bench.sln", [
   "Microsoft Visual Studio Solution File, Format Version 12.00",

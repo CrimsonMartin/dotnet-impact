@@ -93,6 +93,11 @@
           "default": true,
           "description": "Automatically build/refresh the impact map in the background when a workspace opens and unmapped test classes exist."
         },
+        "dotnetImpact.fastDiscovery": {
+          "type": "boolean",
+          "default": true,
+          "description": "At startup, list tests of changed test projects from the built assemblies' metadata (milliseconds) and let the test framework's own listing confirm it in the background. Off: wait for the framework listing of every changed project before the tree updates."
+        },
         "dotnetImpact.persistentTestSessions": {
           "type": "boolean",
           "default": true,

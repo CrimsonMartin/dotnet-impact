@@ -45,6 +45,14 @@ function scanFile(file: string, out: Map<string, SourceLocation>): void {
   } catch {
     return;
   }
+  for (const [fqn, line] of scanClasses(content)) {
+    if (!out.has(fqn)) out.set(fqn, { file, line });
+  }
+}
+
+/** Class declarations in one file's text: [fully-qualified name, 0-based line], in file order. */
+export function scanClasses(content: string): Array<[string, number]> {
+  const found: Array<[string, number]> = [];
   let ns = "";
   const lines = content.split(/\r?\n/);
   for (let i = 0; i < lines.length; i++) {
@@ -54,11 +62,14 @@ function scanFile(file: string, out: Map<string, SourceLocation>): void {
       continue;
     }
     const clsMatch = lines[i].match(CLASS_RE);
-    if (clsMatch) {
-      const fqn = ns ? `${ns}.${clsMatch[1]}` : clsMatch[1];
-      if (!out.has(fqn)) out.set(fqn, { file, line: i });
-    }
+    if (clsMatch) found.push([ns ? `${ns}.${clsMatch[1]}` : clsMatch[1], i]);
   }
+  return found;
+}
+
+/** Directories locateClasses() never descends into. */
+export function isLocateSkippedDir(name: string): boolean {
+  return SKIP_DIRS.has(name.toLowerCase());
 }
 
 /** Find the declaration line of a method within a source file (0-based), if present. */

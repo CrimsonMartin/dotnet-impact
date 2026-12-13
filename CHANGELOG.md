@@ -1,5 +1,25 @@
 # Changelog
 
+## Unreleased
+
+- Faster startup when reopening a repo. Test projects whose sources changed
+  since the last discovery are no longer rebuilt with a full `dotnet build`
+  and listed with one `dotnet test --list-tests` process each: they get the
+  same minimal rebuild a save uses (nothing at all when an earlier session
+  already built them), and their tests are read from the built assemblies'
+  metadata. The test framework's own listing then confirms in the
+  background; a difference is logged, the framework's list wins, and that
+  project skips the metadata shortcut from then on. Turn the shortcut off
+  with `dotnetImpact.fastDiscovery`.
+- The Test Explorer tree is updated in place instead of being cleared and
+  rebuilt when discovery finishes; class and method locations are cached
+  across sessions.
+- The static impact map is not recomputed in a new session when nothing it
+  is computed from changed, and a nested test class no longer makes every
+  startup rebuild the map.
+- The status bar names each startup stage, and the output channel gets a
+  `startup:` line with the time each stage took.
+
 ## 0.4.9
 
 - Live testing has its own **eye** in the Testing toolbar, and it reads the

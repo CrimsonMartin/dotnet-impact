@@ -133,6 +133,7 @@ All under `dotnetImpact.*`; defaults shown.
 | `reusePreviousBuild` | `false` | First save after a reopen: hot-patch onto the previous session's build when it provably still matches, instead of building. Slower first save, faster second. |
 | `idleReleaseMinutes` | `30` | Stop the warm test processes after this long without a run (`0` = keep them). The next save starts cold. |
 | `autoBuildMap` | `true` | Build/refresh the impact map in the background when unmapped test classes exist. |
+| `fastDiscovery` | `true` | At startup, list tests of changed test projects from build metadata first; the test framework's listing confirms in the background and corrects the tree if they differ. |
 | `liveMapRefresh` | `true` | After each run, re-measure coverage for the classes that ran to keep map rows fresh. |
 | `warmCoverageRefresh` | `true` | Collect that coverage through a resident `dotnet-coverage` session (installed on first use). |
 | `learnedBindings` | `true` | Apply binding edges learned from coverage (DI implementations etc.) when selecting tests; only ever adds tests. |

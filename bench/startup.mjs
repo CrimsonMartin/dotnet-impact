@@ -13,6 +13,10 @@
 //   tree_final       tree rebuilt from the discovery result
 //   buildMap         only when discovery reports classes the map lacks
 //   startup_changes  out-of-session change digest (#33)
+//   confirm          background, after ready: the test framework's listing of
+//                    projects that were listed from build metadata
+//                    (--authoritative: discovery waits for the framework
+//                    listing instead, as before fast discovery)
 //   warm             startup warm-up (when the runner has one): test hosts +
 //                    hot-patch baselines readied in the background
 //   save_1 / save_2  edit Core.Support.Do -> prepare -> computeAffected ->
@@ -26,11 +30,41 @@
 // may still be paying for whatever the previous bench left behind, so the
 // reported number is the median of sessions 2..N.
 //
+// --scenario picks what happened to the repo while VS Code was closed; the
+// change is applied before EVERY session, so each one reopens onto it:
+//
+//   warm            nothing changed (default)
+//   cold            first open ever: the per-repo cache (shadow worktree,
+//                   builds, map, discovery) is deleted before each session
+//   edit-test       one .cs file in a test project was edited
+//   edit-src        one .cs file in a non-test project was edited
+//   commit          one .cs edit was committed (HEAD moved: the shadow
+//                   worktree has to follow it)
+//   touch-fixture   a non-code content file (.xml/.json/.txt) inside a test
+//                   project got a new mtime
+//   session-edit    the everyday reopen: in the PREVIOUS session the user
+//                   edited a test file in each of the two largest test
+//                   projects and saved (the shadow was rebuilt, as a save
+//                   does), then closed the editor. Nothing changed since,
+//                   but the discovery cache still describes the tree as it
+//                   was before those edits.
+//
+// The edited file is picked from the project graph (the test project with the
+// most .cs files; the non-test project most test projects depend on) unless
+// --edit <repo-relative path> names one. Edits append a comment line and are
+// reverted when the bench ends (the commit scenario leaves its commits).
+//
+// With --startup-run the bench also does what the extension does next when
+// the #33 digest reports changes: run the affected tests ("startup_run").
+// "verified_ms" = ready_ms + startup_run: the moment the tree's verdicts are
+// about the code on disk again.
+//
 // Usage:
 //   node bench/scaffold.mjs /tmp/fixture large
 //   node bench/bench.mjs --root /tmp/fixture --runs 1 --edits 1   # warm the caches
 //   node bench/startup.mjs --root /tmp/fixture --label baseline --runs 4 --out /tmp/startup.json
-import { execSync } from "node:child_process";
+//   node bench/startup.mjs --root /tmp/fixture --scenario edit-test --no-saves --startup-run --runs 4
+import { execFileSync, execSync } from "node:child_process";
 import { performance } from "node:perf_hooks";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -61,8 +95,19 @@ const warmMaxHosts = Number(get("--warm-max-hosts", "4"));
 // Think time between the two saves (0 = back to back, the worst case for
 // anything the first save leaves running in the background).
 const pauseMs = Number(get("--pause", "0"));
-if (!root) {
-  console.error("usage: node bench/startup.mjs --root <fixtureDir> [--ext <repoDir>] [--label L] [--runs N] [--no-saves] [--warm-start] [--reuse] [--pause ms] [--trace] [--edit-file rel --edit-regex re --replace text] [--out file]");
+const startupRun = argv.includes("--startup-run");
+const authoritative = argv.includes("--authoritative");
+const scenario = get("--scenario", "warm");
+const editOverride = get("--edit", null);
+const SCENARIOS = ["warm", "cold", "edit-test", "edit-src", "commit", "touch-fixture", "session-edit"];
+if (!root || !SCENARIOS.includes(scenario)) {
+  console.error(
+    "usage: node bench/startup.mjs --root <fixtureDir> [--ext <repoDir>] [--label L] [--runs N]\n" +
+      `         [--scenario ${SCENARIOS.join("|")}] [--edit <repo-relative file>]\n` +
+      "         [--startup-run] [--authoritative] [--no-saves] [--out file]\n" +
+      "         [--warm-start] [--warm-max-hosts N] [--reuse] [--pause ms] [--trace]\n" +
+      "         [--edit-file rel --edit-regex re --replace text]"
+  );
   process.exit(2);
 }
 
@@ -71,7 +116,7 @@ const { Runner } = await load("runner.js");
 const { HotPatcher } = await load("hotpatch.js");
 const { SessionRunner } = await load("vstestSession.js");
 const { cacheDirFor, toRepoRelative } = await load("util.js");
-const { testProjects } = await load("projects.js");
+const { testProjects, buildProjectGraph, projectForFile } = await load("projects.js");
 const { classOf } = await load("discover.js");
 const locate = await load("locate.js");
 // Present once the tree model lives in core (it used to be inline in
@@ -128,6 +173,126 @@ function cachedDiscovery(repoRoot) {
     /* first session */
   }
   return cached;
+}
+
+// ---------- scenarios: what changed while the editor was closed ----------
+
+const SKIP = new Set(["bin", "obj", "node_modules", ".git", ".vs", ".impact", "packages"]);
+function filesUnder(dir, re, into = []) {
+  let entries;
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return into;
+  }
+  for (const e of entries.sort((a, b) => (a.name < b.name ? -1 : 1))) {
+    const p = path.join(dir, e.name);
+    if (e.isDirectory()) {
+      if (!SKIP.has(e.name.toLowerCase())) filesUnder(p, re, into);
+    } else if (re.test(e.name)) into.push(p);
+  }
+  return into;
+}
+
+/** Pick the file(s) a scenario edits; repo-relative, deterministic for a given tree. */
+function pickTargets() {
+  if (editOverride) return [editOverride];
+  const graph = buildProjectGraph(root);
+  const all = [...graph.projects.values()];
+  const tests = all.filter((p) => p.isTestProject);
+  const rel = (f) => path.relative(root, f).split(path.sep).join("/");
+  // A nested project dir would attribute a file to two projects; keep to
+  // files whose nearest project is the picked one.
+  const own = (p, re) =>
+    filesUnder(p.dir, re).filter(
+      (f) => !all.some((q) => q !== p && q.dir.startsWith(p.dir + path.sep) && f.startsWith(q.dir + path.sep))
+    );
+  const middle = (xs) => xs[Math.floor(xs.length / 2)];
+  if (scenario === "edit-test" || scenario === "session-edit") {
+    const ranked = tests.map((p) => own(p, /\.cs$/)).filter((cs) => cs.length > 0).sort((a, b) => b.length - a.length);
+    return ranked.slice(0, scenario === "session-edit" ? 2 : 1).map((cs) => rel(middle(cs)));
+  }
+  if (scenario === "touch-fixture") {
+    const best = tests.map((p) => own(p, /\.(xml|json|txt)$/i)).sort((a, b) => b.length - a.length)[0];
+    return best?.length ? [rel(middle(best))] : [];
+  }
+  // edit-src / commit: the non-test project most test projects depend on.
+  const reach = (p, seen = new Set()) => {
+    for (const r of p.references) {
+      const dep = graph.projects.get(path.resolve(r).toLowerCase());
+      if (dep && !seen.has(dep)) {
+        seen.add(dep);
+        reach(dep, seen);
+      }
+    }
+    return seen;
+  };
+  const score = new Map();
+  for (const t of tests) for (const d of reach(t)) if (!d.isTestProject) score.set(d, (score.get(d) ?? 0) + 1);
+  const best = [...score.entries()].sort((a, b) => b[1] - a[1] || (a[0].csproj < b[0].csproj ? -1 : 1))[0]?.[0];
+  const cs = best ? own(best, /\.cs$/) : [];
+  return cs.length ? [rel(middle(cs))] : [];
+}
+
+const mutating = scenario !== "warm" && scenario !== "cold";
+const targets = mutating ? pickTargets() : [];
+if (mutating && targets.length === 0) {
+  console.error(`scenario ${scenario}: no suitable file found under ${root}; pass --edit <file>`);
+  process.exit(2);
+}
+const originals = new Map(
+  scenario === "touch-fixture" ? [] : targets.map((t) => [t, fs.readFileSync(path.join(root, t), "utf8")])
+);
+const gitIn = (args) => execFileSync("git", args, { cwd: root, stdio: ["ignore", "pipe", "pipe"] }).toString();
+
+/** Apply the scenario's out-of-session change before session `n`. */
+async function mutate(n) {
+  if (scenario === "warm") return;
+  if (scenario === "cold") {
+    fs.rmSync(cacheDirFor(root), { recursive: true, force: true });
+    try {
+      gitIn(["worktree", "prune"]);
+    } catch {
+      /* not fatal: ensureShadow prunes too */
+    }
+    return;
+  }
+  if (scenario === "touch-fixture") {
+    const now = new Date();
+    for (const t of targets) fs.utimesSync(path.join(root, t), now, now);
+    return;
+  }
+  const line = `// impact startup bench ${scenario} ${Date.now()}-${n}\n`;
+  if (scenario === "commit") {
+    for (const t of targets) fs.appendFileSync(path.join(root, t), line);
+    gitIn(["add", "--", ...targets]);
+    gitIn(["-c", "user.name=bench", "-c", "user.email=bench@example.invalid", "commit", "-q", "--no-verify", "-m", `bench: startup commit scenario ${n}`]);
+    return;
+  }
+  for (const t of targets) fs.writeFileSync(path.join(root, t), originals.get(t) + line);
+  if (scenario === "session-edit") {
+    // The previous session: its saves rebuilt the edited test projects in the
+    // shadow and re-baselined the change digest. It never re-ran discovery.
+    const previous = new Runner(root);
+    try {
+      await previous.prepare();
+      const graph = previous.projectGraph();
+      const rels = targets.map((t) => toRepoRelative(root, projectForFile(graph, path.join(root, t)).csproj));
+      await previous.buildShadowProjects(rels);
+      previous.recordSourceDigest();
+    } finally {
+      previous.staticMapper?.dispose?.();
+    }
+  }
+}
+function restore() {
+  if (scenario === "commit") return;
+  for (const [t, text] of originals) fs.writeFileSync(path.join(root, t), text);
+}
+if (targets.length > 0) {
+  // Only the top-level directories: file names can be private.
+  const tops = [...new Set(targets.map((t) => t.split("/")[0]))].join("/, ");
+  console.log(`scenario ${scenario}: ${targets.length} file(s) under ${tops}/ change before each session`);
 }
 
 const supportFile = path.join(root, editRel);
@@ -199,6 +364,7 @@ for (let n = 1; n <= runs; n++) {
   const spawnMark = spawnLog.length;
   let runner;
   let hot;
+  await mutate(n);
   try {
     rec.ctor = (await timed(() => {
       runner = new Runner(root);
@@ -213,7 +379,9 @@ for (let n = 1; n <= runs; n++) {
 
     rec.tree_cache = (await timed(() => buildTree(runner, cachedDiscovery(root)))).ms;
     rec.prepare = (await timed(() => runner.prepare())).ms;
-    const disc = await timed(() => runner.discoverAll({}));
+    // The extension lists changed projects from build metadata (fast) and
+    // confirms through the test framework in the background ("confirm").
+    const disc = await timed(() => runner.discoverAll({ fast: !authoritative }));
     rec.discoverAll = disc.ms;
     const tree = await timed(() => buildTree(runner, disc.value));
     rec.tree_final = tree.ms;
@@ -221,9 +389,19 @@ for (let n = 1; n <= runs; n++) {
 
     const owners = new Set();
     for (const methods of Object.values(disc.value)) for (const m of methods) owners.add(classOf(m));
-    const unmapped = [...owners].filter((c) => c && !runner.map.has(c));
+    const unmapped =
+      typeof runner.unmappedClasses === "function"
+        ? runner.unmappedClasses(disc.value)
+        : [...owners].filter((c) => c && !runner.map.has(c));
     rec.unmapped = unmapped.length;
-    rec.buildMap = unmapped.length > 0 ? (await timed(() => runner.buildMap({ discovered: disc.value }))).ms : 0;
+    // extension.ts buildMapWithProgress: prepare() again, then the map.
+    rec.buildMap =
+      unmapped.length > 0
+        ? (await timed(async () => {
+            await runner.prepare();
+            return runner.buildMap({ discovered: disc.value });
+          })).ms
+        : 0;
 
     const changes = await timed(() => runner.sourceChangesSinceLastSession());
     rec.startup_changes = changes.ms;
@@ -233,6 +411,38 @@ for (let n = 1; n <= runs; n++) {
     const readySpawns = spawnsSince(spawnMark);
     rec.spawns.ready = countSpawns(readySpawns);
     rec.ready_dotnet_spawns = describeSpawns(readySpawns.filter((e) => e.kind === "dotnet"));
+
+    if (startupRun && changes.value.length > 0) {
+      // extension.ts runStartupChanges -> executeRun(changed files).
+      const mark = logs.length;
+      const run = await timed(async () => {
+        await runner.prepare();
+        const affected = runner.computeAffected(changes.value);
+        const res = await runner.runAffected(affected);
+        runner.recordSourceDigest();
+        return res;
+      });
+      rec.startup_run = run.ms;
+      rec.startup_run_tests = run.value.outcomes.length;
+      rec.startup_run_ok = run.value.ok;
+      rec.startup_run_timing = logs.slice(mark).find((m) => m.startsWith("timing:")) ?? "";
+      rec.verified_ms = rec.ready_ms + rec.startup_run;
+    }
+
+    if (typeof runner.confirmDiscovery === "function") {
+      // Background, after ready: the framework's listing of metadata-listed projects.
+      const mark = logs.length;
+      const confirm = await timed(async () => {
+        await runner.prepare();
+        return runner.confirmDiscovery({});
+      });
+      if (confirm.value) {
+        rec.confirm = confirm.ms;
+        rec.confirm_projects = Object.keys(confirm.value.methods).length;
+        rec.confirm_differing = Object.keys(confirm.value.differences).length;
+      }
+      for (const m of logs.slice(mark)) if (m.startsWith("discovery:")) console.log(`  ${m.slice(0, 160)}`);
+    }
 
     if (warmStart && typeof runner.warmStart === "function") {
       const warmMark = spawnLog.length;
@@ -311,19 +521,23 @@ for (let n = 1; n <= runs; n++) {
   await new Promise((r) => setTimeout(r, 2500));
 }
 
-const PHASES = ["ctor", "hot_init", "tree_cache", "prepare", "discoverAll", "tree_final", "buildMap", "startup_changes", "ready_ms", "warm", "save_1", "save_2"];
-const steady = sessions.length > 1 ? sessions.slice(1) : sessions;
+restore();
+
+const PHASES = ["ctor", "hot_init", "tree_cache", "prepare", "discoverAll", "tree_final", "buildMap", "startup_changes", "ready_ms", "startup_run", "verified_ms", "confirm", "warm", "save_1", "save_2"];
+// Session 1 may still be paying for whatever ran before the bench; a cold
+// session never does (its cache was just deleted), so every cold one counts.
+const steady = sessions.length > 1 && scenario !== "cold" ? sessions.slice(1) : sessions;
 const summary = {};
 for (const k of PHASES) {
   const xs = steady.map((s) => s[k]).filter((v) => typeof v === "number");
   if (xs.length) summary[k] = Math.round(median(xs));
 }
-console.log("\n=== startup summary (median of sessions 2..N, ms) ===");
+console.log(`\n=== startup summary: ${scenario} (median of ${steady.length} session(s), ms) ===`);
 for (const [k, v] of Object.entries(summary)) console.log(`${k.padEnd(16)} ${String(v).padStart(8)}`);
 
 if (out) {
   fs.mkdirSync(path.dirname(out), { recursive: true });
   const git = (() => { try { return execSync("git rev-parse --short HEAD", { cwd: ext }).toString().trim(); } catch { return "noc"; } })();
-  fs.writeFileSync(out, JSON.stringify({ label, root, git, timestamp: new Date().toISOString(), summary, sessions }, null, 2));
+  fs.writeFileSync(out, JSON.stringify({ label, scenario, root, git, timestamp: new Date().toISOString(), summary, sessions }, null, 2));
   console.log(`\nwrote ${out}`);
 }
