@@ -277,6 +277,11 @@ test("on-demand runs may build the map, take the longer budget and always answer
   assert.equal(calls[0].opts.timeoutS, 900);
   assert.match((await session.runExplicit("/r", [], "/r")).text, /^impact: not verified \(timeout: ran out\); no tests ran\. Retry/);
   assert.match((await session.runExplicit("/r", ["/r/src/Cart.cs"], "/r")).text, /^impact: 1 of 3 affected test\(s\) failed after the edit to src\/Cart\.cs\./);
+  assert.match(explicitRunText(FAILED, ""), /^impact: 1 of 3 affected test\(s\) failed\.\n/);
+  assert.equal(
+    explicitRunText(report({ status: "build-failed", detail: "boom" }), ""),
+    "impact: the build failed; affected tests did not run.\nboom"
+  );
   assert.equal(explicitRunText(report({ status: "nothing-affected" }), ""), "impact: no test is affected by the changes.");
   assert.equal(filesLabel(["/r/a.cs", "/r/b.cs"], "/r"), "2 files (a.cs, b.cs)");
   assert.equal(filesLabel(["/x/a.cs"], "/r"), path.resolve("/x/a.cs"));
