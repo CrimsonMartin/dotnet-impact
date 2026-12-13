@@ -9,6 +9,7 @@ import {
   agentSnippet,
   mergeClaudeSettings,
   mergeLintStaged,
+  mergePiSettings,
   mergePreCommitConfig,
   parseInitArgs,
   planInit,
@@ -242,6 +243,43 @@ test("impact init: usage errors exit 2", async () => {
     const r = await init(root, []);
     assert.equal(r.code, 2);
     assert.match(r.stderr, /usage: impact init/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("mergePiSettings adds dotnet-impact to pi's packages once and keeps the rest", () => {
+  assert.equal(mergePiSettings(undefined), '{\n  "packages": [\n    "npm:dotnet-impact"\n  ]\n}\n');
+  const existing = '{\n    "theme": "dark",\n    "packages": ["npm:@foo/bar"]\n}\n';
+  const merged = mergePiSettings(existing);
+  assert.deepEqual(JSON.parse(merged), { theme: "dark", packages: ["npm:@foo/bar", "npm:dotnet-impact"] });
+  assert.match(merged, /^ {4}"theme"/m, "indentation kept");
+  assert.equal(mergePiSettings(merged), merged, "idempotent");
+  for (const ours of ['"npm:dotnet-impact@0.6.0"', '{ "source": "npm:dotnet-impact", "skills": [] }']) {
+    const text = `{ "packages": [${ours}] }`;
+    assert.equal(JSON.parse(mergePiSettings(text)).packages.length, 1, `${ours} is already ours`);
+  }
+  assert.throws(() => mergePiSettings('{ "packages": "npm:x" }'), /not an array/);
+  assert.throws(() => mergePiSettings("[1]"), /not a JSON object/);
+});
+
+test("impact init --pi: writes .pi/settings.json, dry run writes nothing, re-run unchanged, broken JSON is a conflict", async () => {
+  const root = gitRepo();
+  try {
+    const dry = await init(root, ["--pi", "--dry-run"]);
+    assert.equal(dry.code, 0, dry.stderr);
+    assert.match(dry.stdout, /would create \.pi\/settings\.json/);
+    assert.ok(!fs.existsSync(path.join(root, ".pi")), "--dry-run wrote something");
+    const real = await init(root, ["--pi"]);
+    assert.equal(real.code, 0, real.stdout + real.stderr);
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(root, ".pi", "settings.json"), "utf8")), { packages: ["npm:dotnet-impact"] });
+    const again = await init(root, ["--pi"]);
+    assert.match(again.stdout, /unchanged\s+\.pi\/settings\.json/);
+    fs.writeFileSync(path.join(root, ".pi", "settings.json"), "{ not json");
+    const broken = await init(root, ["--pi"]);
+    assert.equal(broken.code, 1);
+    assert.match(broken.stdout, /skipped\s+\.pi\/settings\.json: .*pi install -l npm:dotnet-impact/);
+    assert.equal(fs.readFileSync(path.join(root, ".pi", "settings.json"), "utf8"), "{ not json");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

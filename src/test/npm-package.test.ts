@@ -55,6 +55,10 @@ test("npm package: packs the CLI only and runs from the installed tarball", { ti
     assert.deepEqual(manifest.bin, { impact: "out/cli.js", "dotnet-impact": "out/cli.js" });
     assert.equal(manifest.devDependencies, undefined);
     assert.ok(manifest.engines?.node);
+    // pi package (pi docs, packages.md): the extension, no peerDependencies.
+    assert.deepEqual(manifest.pi, { extensions: ["./out/pi/extension.js"] });
+    assert.ok(manifest.keywords.includes("pi-package"));
+    assert.equal(manifest.peerDependencies, undefined);
 
     const packed = await run(npm, ["pack", "--json", "--pack-destination", tmp], pkgDir);
     assert.equal(packed.code, 0, packed.stderr);
@@ -62,7 +66,7 @@ test("npm package: packs the CLI only and runs from the installed tarball", { ti
     const report = JSON.parse(packed.stdout);
     const info = Array.isArray(report) ? report[0] : Object.values(report)[0] as { files: Array<{ path: string }>; filename: string };
     const files: string[] = info.files.map((f: { path: string }) => f.path);
-    for (const must of ["out/cli.js", "out/core/runner.js", "helper-static/Program.cs", "helper-static/ImpactStaticMap.csproj", "LICENSE", "README.md", "package.json"]) {
+    for (const must of ["out/cli.js", "out/core/runner.js", "out/pi/extension.js", "out/core/piImpact.js", "helper-static/Program.cs", "helper-static/ImpactStaticMap.csproj", "LICENSE", "README.md", "package.json"]) {
       assert.ok(files.includes(must), `tarball lacks ${must}`);
     }
     for (const f of files) {

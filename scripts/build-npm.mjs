@@ -11,6 +11,7 @@
 //   dist/npm/package.json        generated (name dotnet-impact, bins, deps)
 //   dist/npm/out/**.js           compiled CLI + core, no tests/maps/extension
 //   dist/npm/helper*/            helper project sources (built on first use)
+//   dist/npm/out/pi/extension.js the pi extension (`pi install npm:dotnet-impact`)
 //   dist/npm/README.md, LICENSE
 //
 // Usage:
@@ -97,6 +98,10 @@ function checkClosure(rel, seen = new Set()) {
   return seen;
 }
 const closure = checkClosure("cli.js");
+// The pi extension (src/pi/extension.ts), loaded by pi from the manifest's
+// `pi.extensions`: same rule, and it must not need pi's own packages.
+const PI_ENTRY = "pi/extension.js";
+checkClosure(PI_ENTRY);
 
 // --- helper sources ------------------------------------------------------
 // Built locally with `dotnet build` on first use (into the cache dir), so
@@ -150,11 +155,15 @@ const pkg = {
   homepage: "https://github.com/CrimsonMartin/dotnet-impact#readme",
   repository: rootPkg.repository,
   bugs: { url: "https://github.com/CrimsonMartin/dotnet-impact/issues" },
-  keywords: ["dotnet", "csharp", "test impact analysis", "affected tests", "pre-commit", "ai agents", "claude code", "xunit", "nunit", "mstest"],
+  keywords: ["dotnet", "csharp", "test impact analysis", "affected tests", "pre-commit", "ai agents", "claude code", "pi-package", "xunit", "nunit", "mstest"],
   bin: { impact: "out/cli.js", "dotnet-impact": "out/cli.js" },
   files: ["out/", ...helpers.map((h) => `${h}/`), "README.md", "LICENSE"],
   engines: { node: rootPkg.engines?.node ?? ">=18" },
   dependencies: rootPkg.dependencies ?? {},
+  // pi package manifest (pi docs, packages.md): `pi install npm:dotnet-impact`
+  // loads this extension, which runs this package's own out/cli.js. It
+  // imports nothing from pi, so no peerDependencies.
+  pi: { extensions: [`./out/${PI_ENTRY}`] },
 };
 fs.writeFileSync(path.join(outDir, "package.json"), JSON.stringify(pkg, null, 2) + "\n");
 

@@ -45,6 +45,16 @@
   daemon by default (started on the first edit, about 0.9 GB resident until
   it idles out); `--no-daemon`, or `impact init --claude-code --no-daemon`,
   opts out.
+- pi extension: the `dotnet-impact` npm package is also a pi package (`pi
+  install npm:dotnet-impact`, or `impact init --pi` for the project's
+  `.pi/settings.json`). After pi's `edit`/`write` tools change C# or
+  project files it runs the affected tests once per assistant message
+  (several edits, one run; never two runs on one repository at a time) and
+  gives the model the failing tests or build errors; passes cost no tokens,
+  a missing impact map is mentioned once per session. `/impact` and an
+  `impact_run` tool run on demand. It uses a running `impact serve` daemon
+  but starts one only with `IMPACT_DAEMON=1`; `IMPACT_PI=0` turns it off.
+  See docs/agents.md.
 - New guides: `docs/agents.md` and `docs/hooks.md`; `docs/ci.md` installs
   the CLI from npm.
 - The VSIX no longer ships the benchmarks and docs (1.83 MB → 629 KB).

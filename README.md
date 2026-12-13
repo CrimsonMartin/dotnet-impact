@@ -88,6 +88,7 @@ The same engine ships as a CLI for hooks and coding agents:
 
 Install: `npm install -g dotnet-impact` (or run it as `npx dotnet-impact <command>`).
 Guides: [AI agents](docs/agents.md) · [git hooks](docs/hooks.md) · [CI](docs/ci.md).
+For [pi](https://pi.dev): `pi install npm:dotnet-impact` adds an extension that runs the affected tests after each C# edit ([pi](docs/agents.md#pi)).
 
 ```
 impact build-map                  # build or refresh the map (background/overnight)

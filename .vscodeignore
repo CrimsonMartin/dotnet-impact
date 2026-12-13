@@ -29,3 +29,5 @@ dist/**
 .vscode/**
 media/icon.svg
 *.tgz
+# The pi extension ships in the npm package only.
+out/pi/**

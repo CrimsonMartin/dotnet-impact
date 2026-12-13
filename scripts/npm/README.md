@@ -11,6 +11,7 @@ Requires the .NET SDK and git on PATH, and Node 18 or later.
 npm install -g dotnet-impact      # installs `impact` (and `dotnet-impact`)
 # or, without installing:
 npx dotnet-impact status
+pi install npm:dotnet-impact      # pi: the CLI plus an extension that tests each C# edit
 ```
 
 ```
