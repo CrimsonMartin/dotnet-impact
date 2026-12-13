@@ -100,8 +100,59 @@ export class HotPatcher {
     };
   }
 
+  /** Bumped by reset(): a load answered after a reset belongs to a dead epoch. */
+  private epoch = 0;
+
+  /** Delta generations committed since the last build/reset (0 = hosts run what is on disk). */
+  get generation(): number {
+    return this.gen;
+  }
+
+  /** Any live testhost registered with the hot-patch hook? */
+  hasLiveHosts(): boolean {
+    return this.liveHosts().length > 0;
+  }
+
+  /** Spawn the delta service in the background (no-op once it is up). */
+  prestart(): void {
+    void this.ensureStarted().catch(() => false);
+  }
+
+  /**
+   * Load a baseline that an EARLIER session persisted, proving first that it
+   * still is the code on disk: the service refuses unless the complog matches
+   * the dll's pdb AND every source it embeds is byte-identical to the shadow
+   * file now, `exemptShadowFiles` excepted (the files being saved — their
+   * difference is exactly what the delta will carry). Anything else that
+   * moved would be missing from every delta, i.e. a stale green.
+   */
+  async loadVerified(
+    csprojAbs: string,
+    complog: string,
+    shadowCsproj: string,
+    dll: string,
+    exemptShadowFiles: string[]
+  ): Promise<{ ok: boolean; reason?: string }> {
+    if (!(await this.ensureStarted())) return { ok: false, reason: "delta service unavailable" };
+    const epoch = this.epoch;
+    const r = await this.request({
+      cmd: "load",
+      binlog: complog,
+      csproj: shadowCsproj,
+      dll,
+      verifySources: true,
+      exempt: exemptShadowFiles,
+      defer: true,
+    });
+    if (!r.ok) return { ok: false, reason: r.reason };
+    if (epoch !== this.epoch) return { ok: false, reason: "superseded by a build" };
+    this.loaded.add(csprojAbs);
+    return { ok: true };
+  }
+
   /** Drop all delta state; call after any real build (baselines went stale). */
   reset(): void {
+    this.epoch++;
     this.loaded.clear();
     this.gen = 0;
     this.hostGen.clear();
@@ -132,14 +183,19 @@ export class HotPatcher {
     void (async () => {
       if (!(await this.ensureStarted()) || this.loaded.has(csprojAbs)) return;
       const caps = intersectCapabilities(this.liveHosts().map((h) => h.capabilities));
+      const epoch = this.epoch;
       const r = await this.request({
         cmd: "load",
         binlog: complog,
         csproj: shadowCsproj,
         dll,
+        // One EnC session start for the whole set (at the first delta), not
+        // one per project: every restart re-adds every loaded project.
+        defer: true,
         ...(caps ? { caps } : {}),
       });
-      if (r.ok) this.loaded.add(csprojAbs);
+      // A reset that overtook this load dropped it service-side too.
+      if (r.ok && epoch === this.epoch) this.loaded.add(csprojAbs);
     })();
   }
 
@@ -204,6 +260,7 @@ export class HotPatcher {
     };
     const { exemptAbs, loadAlsoAbs } = apiGuardExemptFor(graph, [...byProject.keys()], hasBaseline);
 
+    const tLoad = Date.now();
     // Load owners + dependents on demand (once per epoch). Mid-epoch loads
     // are refused by the service (session restarts would corrupt generation
     // chaining), which lands here as a load failure → build path → reset.
@@ -218,6 +275,7 @@ export class HotPatcher {
         binlog: binlogs[rel],
         csproj: shadowCsproj,
         dll,
+        defer: true, // the delta below starts the session once
         ...(caps ? { caps } : {}),
       });
       if (!r.ok) {
@@ -233,10 +291,14 @@ export class HotPatcher {
     const filesAbs = [...byProject.values()].flat();
     const label = filesAbs.map((f) => path.basename(f)).join("+");
     const deltas: Array<{ assembly: string; md: Buffer; il: Buffer; pdb: Buffer }> = [];
+    const tEmit = Date.now();
     const r = await this.request({
       cmd: "delta",
       files: filesAbs.map((f) => path.join(this.shadowDir!, toRepoRelative(this.repoRoot, f))),
       ...(exemptAbs.length > 0 ? { apiGuardExempt: exemptAbs.map((p) => this.shadowPathOf(p)) } : {}),
+      // Deferred loads (cold start: issued before any host existed) leave the
+      // session unstarted; it starts here with what the hosts can apply.
+      ...(caps ? { caps } : {}),
     });
     if (!r.ok && (r.reason ?? "").startsWith("no-op")) {
       // Semantically unchanged file(s): nothing to patch, not a failure — but
@@ -278,6 +340,7 @@ export class HotPatcher {
     // pick up the stale on-disk dll later.) Treating the skip as a rejection
     // is what killed the fast path in multi-test-project repos ("rejected
     // delta for all changes": every save refused by every OTHER project's host).
+    const tPush = Date.now();
     let patchedHosts = 0;
     const survivors: string[] = []; // pid files that stayed live and unrefused
     for (const host of hosts) {
@@ -344,7 +407,10 @@ export class HotPatcher {
     for (const csprojAbs of byProject.keys()) {
       this.diagnosticsSink({ kind: "clear", projectRel: toRepoRelative(this.repoRoot, csprojAbs) });
     }
-    this.log(`hotpatch: applied ${deltas.length} delta(s) to ${patchedHosts} testhost(s)`);
+    this.log(
+      `hotpatch: applied ${deltas.length} delta(s) to ${patchedHosts} testhost(s) ` +
+        `(load ${tEmit - tLoad}ms, emit ${tPush - tEmit}ms, push ${Date.now() - tPush}ms)`
+    );
     return true;
   }
 
@@ -495,13 +561,18 @@ export class HotPatcher {
         env.DOTNET_ROOT = path.dirname(dotnet);
         env.PATH = `${path.dirname(dotnet)}${path.delimiter}${env.PATH ?? ""}`;
       }
-      this.proc = spawn(dotnet, [dll], { cwd: this.repoRoot, env, stdio: ["pipe", "pipe", "pipe"] });
+      const proc = spawn(dotnet, [dll], { cwd: this.repoRoot, env, stdio: ["pipe", "pipe", "pipe"] });
+      this.proc = proc;
       this.proc.on("error", () => {
+        if (this.proc !== proc) return; // a disposed predecessor: not ours to clear
         this.ready = false;
         this.proc = undefined;
       });
       this.proc.stdin!.on("error", () => undefined);
       this.proc.on("exit", () => {
+        // A service disposed earlier (idle release) exits up to a second
+        // later; by then a successor may be running — leave its state alone.
+        if (this.proc !== proc) return;
         this.ready = false;
         this.proc = undefined;
         this.loaded.clear();
@@ -591,6 +662,11 @@ export class HotPatcher {
     } catch {
       /* ignore */
     }
+    // Requests in flight die with the process: answer them now (the exit
+    // handler no longer speaks for a disposed process).
+    for (const [, resolve] of this.pending) resolve({ ok: false, reason: "service disposed" });
+    this.pending.clear();
+    this.loaded.clear();
     this.ready = false;
     this.proc = undefined;
     this.starting = null;
