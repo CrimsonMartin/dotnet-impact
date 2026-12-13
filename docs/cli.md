@@ -250,6 +250,7 @@ lock:        held by pid 81234 for 40s
 shadow:      /home/me/.impact/app-1a2b3c4d5e6f/shadow
 dotnet:      dotnet (SDK 10.0.403)
 sessions:    supported by the SDK's vstest (editor only; CLI runs use dotnet test)
+daemon:      running, pid 90112, up 12 min, 37 run(s) served, 896 MB in 7 process(es)
 ```
 
 `--format json` gives the same information as one object: `schema`,
@@ -258,7 +259,10 @@ sessions:    supported by the SDK's vstest (editor only; CLI runs use dotnet tes
 `projects {total, test}`, `base {ref, source, mergeBase}`,
 `lock {held, pid, ageSeconds, stale}`, `shadow {present, path}`,
 `dotnet {path, version, error?}` and
-`sessions {vstestConsole, supportsSessions, usedByCli}`. It exits 0 even
+`sessions {vstestConsole, supportsSessions, usedByCli}` and
+`daemon {state, pid, build, uptimeSeconds, idleSeconds, idleMinutes, runs,
+memoryBytes, processes}` (`state`: `none`, `running`, `mismatch` for a daemon
+of another Impact build, `unresponsive`; see [serve.md](serve.md)). It exits 0 even
 outside a git repository.
 
 ## Environment

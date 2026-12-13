@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- `impact run --daemon` / `IMPACT_DAEMON=1` no longer start a daemon for a
+  run that cannot use one (no impact map, nothing affected, no dotnet, no
+  commits); such runs finish in-process and leave nothing idling.
+- The extension drops its warm testhosts and hot-patch state before a test
+  run when another process (`impact serve`, a CLI run, `build-map`) held
+  the shadow worktree since its previous run, so that run builds instead of
+  patching hosts that may be running replaced dlls.
+- `impact doctor` reports the repository's `impact serve` daemon (pid,
+  uptime, runs served, resident memory; `daemon` in `--format json`).
 - The CLI is published to npm as `dotnet-impact` (`npm install -g
   dotnet-impact` puts `impact` and `dotnet-impact` on PATH; `npx
   dotnet-impact` works without installing), so agents, hooks and CI no
