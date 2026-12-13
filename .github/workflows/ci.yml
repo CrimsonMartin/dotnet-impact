@@ -23,3 +23,26 @@ jobs:
           name: vsix
           path: "*.vsix"
           retention-days: 14
+
+  # Functional guard for the performance paths (docs/perf-testing.md): runs
+  # both benches on the small scaffold fixture and fails on behaviour, e.g. a
+  # warm reopen that starts a dotnet process or an edit that misses the fast
+  # path. It does not compare milliseconds.
+  bench-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: dotnet --version
+      - run: npm run bench:smoke
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: bench-smoke
+          path: bench/results/smoke/
+          retention-days: 14

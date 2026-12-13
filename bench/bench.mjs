@@ -25,6 +25,8 @@ import { performance } from "node:perf_hooks";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+// Must load before anything from out/: wraps child_process to count spawns.
+import { spawnLog, spawnsSince, countSpawns } from "./spawns.mjs";
 
 const argv = process.argv.slice(2);
 const get = (name, dflt) => {
@@ -103,7 +105,16 @@ for (let pass = 1; pass <= runs; pass++) {
     rec["buildMap"] = mapRes.ms;
     // Second buildMap with no source change in between: the steady-state
     // refresh / extension-reload path (up-to-date assemblies).
-    rec["buildMap_warm"] = (await timed(() => runner.buildMap({ discovered: disc.value }))).ms;
+    // What it did is recorded next to how long it took (phases reported and
+    // processes started): smoke.mjs fails when an unchanged tree triggers a
+    // build or a static-map recompute.
+    const warmPhases = [];
+    const warmMark = spawnLog.length;
+    rec["buildMap_warm"] = (
+      await timed(() => runner.buildMap({ discovered: disc.value, onPhase: (m) => warmPhases.push(m) }))
+    ).ms;
+    rec["buildMap_warm_phases"] = warmPhases;
+    rec["buildMap_warm_spawns"] = countSpawns(spawnsSince(warmMark));
 
     // buildMap_dirty_leaf: the per-save map-refresh flow for a LEAF test
     // project (nothing references the test projects): file saved -> prepare()
@@ -113,7 +124,14 @@ for (let pass = 1; pass <= runs; pass++) {
     // cached parsed graphs. (Placed before edit_cycle so no Core edit is
     // pending.)
     {
-      const leafFile = path.join(root, "tests/T2/T2_5Tests.cs");
+      // T2_5 on the large fixture; the small one only has T0.
+      let leafFile = path.join(root, "tests/T2/T2_5Tests.cs");
+      if (!fs.existsSync(leafFile)) {
+        const testsDir = path.join(root, "tests");
+        const proj = fs.readdirSync(testsDir).sort().at(-1);
+        const file = fs.readdirSync(path.join(testsDir, proj)).filter((f) => f.endsWith("Tests.cs")).sort().at(-1);
+        leafFile = path.join(testsDir, proj, file);
+      }
       fs.appendFileSync(leafFile, `\n// impact-bench-leaf-${pass}-${Date.now()}\n`);
       const leaf = await timed(async () => {
         await runner.prepare(); // per-save resync (changed file -> shadow)
@@ -144,6 +162,7 @@ for (let pass = 1; pass <= runs; pass++) {
     rec["warmup_ok"] = warmup.ok;
     if (!warmup.ok) rec["warmup_output_tail"] = (warmup.output || "").slice(-500);
     const perEdit = [];
+    const editMark = spawnLog.length;
     for (let i = 0; i < edits; i++) {
       const mark = logs.length;
       const r = await timed(() => doEdit(++supportLiteral));
@@ -153,6 +172,7 @@ for (let pass = 1; pass <= runs; pass++) {
     rec["edit_cycle_median_ms"] = median(rec["edit_cycle"]);
     rec["edit_ok"] = perEdit.filter((e) => e.ok).length;
     rec["fastpath_hits"] = perEdit.filter((e) => e.fastpathHit).length;
+    rec["edit_cycle_spawns"] = countSpawns(spawnsSince(editMark));
 
     // refreshPending: queue two mapped test classes, drain via classic coverage.
     const fqns = runner.map.classes().filter((f) => (runner.map.entry(f)?.csproj ?? "").endsWith(".csproj"));
