@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.0
 
 - Faster startup when reopening a repo. Test projects whose sources changed
   since the last discovery are no longer rebuilt with a full `dotnet build`
@@ -19,6 +19,35 @@
   startup rebuild the map.
 - The status bar names each startup stage, and the output channel gets a
   `startup:` line with the time each stage took.
+- Fix: with .NET SDK 11 installed, the first test run hung forever. The
+  vstest.console shipped in SDK 11 no longer has the test-session API the
+  warm testhosts use, and the request was never answered. Impact now checks
+  for that API, uses a bundled vstest (downloaded once from NuGet) when the
+  SDK's lacks it, and every session start has a time limit.
+- Fix (stale green): with two test projects sharing a library and only one
+  holding a warm testhost, a breaking library edit was hot-patched into that
+  host while the other project's host started later from the pre-edit dll
+  and reported green. Every test project of a run now needs a current host
+  before the fast path is taken; otherwise the save builds.
+- The second save of a session no longer waits for the delta service's cold
+  first compile: the service and the test session helper start alongside the
+  first build, and the service warms up off the save path.
+- Idle release: after `dotnetImpact.idleReleaseMinutes` (default 30, `0` =
+  never) without a run, the warm test processes and the delta service are
+  stopped and their memory freed. The next save starts cold.
+- `dotnetImpact.warmStart` (off by default) starts testhosts and loads
+  hot-patch baselines right after startup, capped by `warmStartMaxHosts`
+  (default 2). `dotnetImpact.reusePreviousBuild` (off by default) hot-patches
+  the first save onto the previous session's build when it provably matches.
+- The cache in `~/.impact` cleans itself up: a daily background pass removes
+  caches whose repository is gone, the rebuildable parts of caches unused
+  for 30 days, and least-recently-used caches beyond a 20 GB budget (never
+  one used in the last 7 days, never the open repository). New commands
+  `Impact: Clear cache for this repository` and `Impact: Show cache usage`,
+  and `impact cache status|prune|clear` in the CLI. See `docs/cache.md`.
+- Tests no longer leave cache directories in `~/.impact`; CI pins .NET SDK
+  10, also runs the bench smoke under SDK 11, and fails when a warm reopen
+  starts a build or a second save misses the fast path.
 
 ## 0.4.9
 

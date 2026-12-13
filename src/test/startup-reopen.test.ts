@@ -77,7 +77,10 @@ function scaffold(dotnet: string): string {
       env: { ...process.env, GIT_AUTHOR_NAME: "t", GIT_AUTHOR_EMAIL: "t@t", GIT_COMMITTER_NAME: "t", GIT_COMMITTER_EMAIL: "t@t" },
     });
   run(dotnet, "new", "sln", "-n", "Demo", "--format", "sln");
-  run(dotnet, "sln", "Demo.sln", "add", "src/Calc/Calc.csproj", "tests/Calc.Tests/Calc.Tests.csproj");
+  // One project per call, no solution folders: the SDK 11 CLI rejects the
+  // two-project form ("Solution folder 'src' already contains a project…").
+  run(dotnet, "sln", "Demo.sln", "add", "--in-root", "src/Calc/Calc.csproj");
+  run(dotnet, "sln", "Demo.sln", "add", "--in-root", "tests/Calc.Tests/Calc.Tests.csproj");
   run("git", "init", "-q");
   run("git", "add", "-A");
   run("git", "commit", "-qm", "init");
