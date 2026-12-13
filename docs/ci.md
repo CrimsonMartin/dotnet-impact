@@ -14,10 +14,11 @@ impact run --base <PR base sha> --strict # affected tests only; non-zero on fail
 `--strict` (alias `--ci`) flips the CLI's hook-safety rule: locally, a
 missing map or a busy shadow warns and exits 0 so a commit is never blocked
 on infrastructure — in a pipeline that same soft skip would green-light an
-untested PR, so `--strict` fails the step with the reason instead. Exit
-codes: 0 = affected tests passed or nothing affected, 1 = tests or build
-failed, 2 = usage, 3 = not verified (no map, lock busy, timeout) under
-`--strict`.
+untested PR, so `--strict` exits 3 with the reason instead. Exit codes: 0 =
+affected tests passed or nothing affected, 1 = test or build failures, 2 =
+usage, 3 = not verified (missing map, busy shadow, timeout, a `--base` that
+can't be diffed in a shallow clone, ...). With `fetch-depth: 0` the PR base
+is always diffable. Full reference: [cli.md](cli.md).
 
 ## Getting the CLI onto a runner
 

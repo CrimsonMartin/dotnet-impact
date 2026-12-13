@@ -20,7 +20,7 @@ Without a global install every command below also works as
 impact run [files...] --strict --format json [--timeout <s>] [--wait-lock <s>]
 ```
 
-prints exactly one JSON object on stdout:
+prints exactly one JSON object on stdout (full reference: [cli.md](cli.md)):
 
 ```json
 {

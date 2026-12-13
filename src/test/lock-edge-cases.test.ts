@@ -92,7 +92,10 @@ test("acquireShadowLock: lock file with whitespace pid is reclaimed", async () =
   const root = fs.mkdtempSync(path.join(require("os").tmpdir(), "impact-lock-ws-"));
   try {
     fs.mkdirSync(cacheDirFor(root), { recursive: true });
-    fs.writeFileSync(path.join(cacheDirFor(root), "shadow.lock"), "  12345  ");
+    // A pid that is certainly dead (a reaped child), not a fixed number that
+    // may belong to a live process on a busy runner.
+    const dead = require("child_process").spawnSync(process.execPath, ["-e", "0"]).pid;
+    fs.writeFileSync(path.join(cacheDirFor(root), "shadow.lock"), `  ${dead}  `);
     // Number("  12345  ") = 12345, Number.isInteger(12345) = true, 12345 > 0 = true
     // Then process.kill(12345, 0) fails with ESRCH → isStale returns true.
     // So this IS reclaimed. But if 12345 were alive, it would be stolen.

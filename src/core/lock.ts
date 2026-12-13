@@ -51,6 +51,21 @@ export async function acquireShadowLock(
   return acquireFileLock(path.join(dir, "shadow.lock"), waitMs);
 }
 
+/**
+ * Who holds a lock file, for diagnostics (`impact doctor`). Read-only:
+ * `stale` means the next acquire will reclaim it.
+ */
+export function lockInfo(file: string): { held: boolean; pid?: number; ageMs?: number; stale?: boolean } {
+  try {
+    const pid = Number(fs.readFileSync(file, "utf8"));
+    const ageMs = Date.now() - fs.statSync(file).mtimeMs;
+    const stale = isStale(file);
+    return { held: !stale, pid: Number.isInteger(pid) && pid > 0 ? pid : undefined, ageMs, stale };
+  } catch {
+    return { held: false };
+  }
+}
+
 /** True when `file` is a lock held by a live process (this one included). Read-only probe. */
 export function lockFileHeld(file: string): boolean {
   return fs.existsSync(file) && !isStale(file);

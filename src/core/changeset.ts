@@ -66,17 +66,29 @@ export async function detectBase(repoRoot: string): Promise<string | undefined> 
  * Files the branch's commits changed: `base...HEAD` (three-dot — the diff of
  * merge-base(base, HEAD) against HEAD, so drift committed on base is excluded).
  * Rename origins are included: the old path's tests are still affected.
- * A failing diff (no merge base, unborn HEAD) degrades to an empty list.
+ * A failing diff (no merge base, unborn HEAD) degrades to an empty list;
+ * committedDiff reports the failure instead.
  */
 export async function committedDiffFiles(repoRoot: string, base: string): Promise<string[]> {
+  return (await committedDiff(repoRoot, base)).files;
+}
+
+/** committedDiffFiles plus git's error when the diff could not be computed. */
+export async function committedDiff(
+  repoRoot: string,
+  base: string
+): Promise<{ files: string[]; error?: string }> {
   const res = await git(repoRoot, ["diff", "--name-status", "-z", `${base}...HEAD`]);
-  if (res.code !== 0) return [];
+  if (res.code !== 0) {
+    const why = (res.stderr || res.stdout).trim().split(/\r?\n/)[0] || `exit ${res.code}`;
+    return { files: [], error: why };
+  }
   const files: string[] = [];
   for (const e of parseNameStatusZ(res.stdout)) {
     files.push(e.file);
     if (e.origin) files.push(e.origin);
   }
-  return files;
+  return { files };
 }
 
 export interface CliSelection {
@@ -86,18 +98,49 @@ export interface CliSelection {
   staged?: boolean;
 }
 
+export interface CliChangeSet {
+  /** Repo-relative changed files. */
+  files: string[];
+  /** The base the committed part was diffed against, if any. */
+  base?: string;
+  baseSource: "explicit" | "auto" | "none";
+  /**
+   * Set when a base was known but `base...HEAD` failed (shallow clone without
+   * the merge base, unrelated histories). The committed part is then unknown
+   * and `files` holds only the uncommitted part.
+   */
+  error?: string;
+}
+
+/** cliChangeSet's file list alone (a failed base diff contributes nothing). */
+export async function cliChangedFiles(repoRoot: string, opts: CliSelection): Promise<string[]> {
+  return (await cliChangeSet(repoRoot, opts)).files;
+}
+
 /**
  * The CLI changed-set (repo-relative paths):
  *   --staged            index only
  *   --base <ref>        ref...HEAD ∪ dirty tree (∪ index only, with --staged)
  *   (default)           auto-detected base...HEAD ∪ dirty tree
- * Every degradation (no remote, branch not ahead, detached HEAD without an
- * upstream) collapses to the dirty tree, i.e. Runner.changedFiles()'s default.
+ * No resolvable base (no remote, detached HEAD without an upstream) and a
+ * branch not ahead of its base collapse to the dirty tree, i.e.
+ * Runner.changedFiles()'s default. A base that resolves but cannot be diffed
+ * is reported in `error`, never silently dropped.
  */
-export async function cliChangedFiles(repoRoot: string, opts: CliSelection): Promise<string[]> {
+export async function cliChangeSet(repoRoot: string, opts: CliSelection): Promise<CliChangeSet> {
   const files = new Set<string>();
   const base = opts.base ?? (opts.staged ? undefined : await detectBase(repoRoot));
-  if (base) for (const f of await committedDiffFiles(repoRoot, base)) files.add(f);
+  const baseSource = opts.base ? "explicit" : base ? "auto" : "none";
+  let error: string | undefined;
+  if (base) {
+    // An unborn HEAD has no committed work to diff: nothing is missing.
+    const head = await git(repoRoot, ["rev-parse", "--verify", "--quiet", "HEAD"]);
+    if (head.code === 0) {
+      const diff = await committedDiff(repoRoot, base);
+      for (const f of diff.files) files.add(f);
+      if (diff.error) error = `cannot diff ${base}...HEAD: ${diff.error}`;
+    }
+  }
   if (opts.staged) {
     const res = await git(repoRoot, ["diff", "--name-status", "-z", "--cached"]);
     for (const e of parseNameStatusZ(res.stdout)) {
@@ -111,5 +154,5 @@ export async function cliChangedFiles(repoRoot: string, opts: CliSelection): Pro
       if (e.origin) files.add(e.origin);
     }
   }
-  return [...files];
+  return { files: [...files], base, baseSource, error };
 }

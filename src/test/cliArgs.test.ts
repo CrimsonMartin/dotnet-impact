@@ -45,7 +45,7 @@ test("validateCommandArgs: flags and files are rejected per command", () => {
 });
 
 test("CI flags (#24): parsed, scoped to their commands, composable", () => {
-  // --ci is run-only, --if-missing is build-map-only, --format is affected-only.
+  // --ci is run-only, --if-missing is build-map-only.
   assert.deepEqual(validateCommandArgs(parseCliArgs(["run", "--ci", "--base", "origin/main"])), []);
   assert.deepEqual(validateCommandArgs(parseCliArgs(["build-map", "--if-missing"])), []);
   assert.deepEqual(validateCommandArgs(parseCliArgs(["affected", "--format", "json"])), []);
@@ -55,9 +55,48 @@ test("CI flags (#24): parsed, scoped to their commands, composable", () => {
   assert.deepEqual(validateCommandArgs(parseCliArgs(["run", "--if-missing"])), [
     "--if-missing is not valid for run",
   ]);
-  assert.deepEqual(validateCommandArgs(parseCliArgs(["run", "--format", "json"])), [
-    "--format is not valid for run",
+  assert.deepEqual(validateCommandArgs(parseCliArgs(["status", "--format", "json"])), [
+    "--format is not valid for status",
   ]);
+});
+
+test("agent-contract flags: --strict/--timeout/--wait-lock on run, --format per command", () => {
+  assert.deepEqual(
+    validateCommandArgs(
+      parseCliArgs(["run", "--strict", "--format", "json", "--timeout", "90", "--wait-lock", "0", "a.cs"])
+    ),
+    []
+  );
+  assert.deepEqual(validateCommandArgs(parseCliArgs(["run", "--timeout", "0.5", "--wait-lock", "2.5"])), []);
+  assert.deepEqual(validateCommandArgs(parseCliArgs(["doctor", "--format", "json"])), []);
+  // run and doctor speak text|json; affected keeps lines|json.
+  assert.deepEqual(validateCommandArgs(parseCliArgs(["run", "--format", "lines"])), [
+    "--format lines is not valid (expected: text, json)",
+  ]);
+  assert.deepEqual(validateCommandArgs(parseCliArgs(["affected", "--format", "text"])), [
+    "--format text is not valid (expected: lines, json)",
+  ]);
+  for (const bad of ["0", "abc", "1e3", "-5", ""]) {
+    assert.deepEqual(validateCommandArgs(parseCliArgs(["run", "--timeout", bad])), [
+      `--timeout ${bad} is not valid (expected: seconds, greater than 0)`,
+    ]);
+  }
+  assert.deepEqual(validateCommandArgs(parseCliArgs(["run", "--wait-lock", "soon"])), [
+    "--wait-lock soon is not valid (expected: seconds, 0 or more)",
+  ]);
+  assert.deepEqual(validateCommandArgs(parseCliArgs(["affected", "--strict"])), [
+    "--strict is not valid for affected",
+  ]);
+  assert.deepEqual(validateCommandArgs(parseCliArgs(["affected", "--timeout", "5"])), [
+    "--timeout is not valid for affected",
+  ]);
+});
+
+test("-- ends flag parsing: later tokens are paths even when they look like flags", () => {
+  const p = parseCliArgs(["run", "--strict", "--", "--weird.cs", "b.cs"]);
+  assert.deepEqual(p.errors, []);
+  assert.deepEqual(p.files, ["--weird.cs", "b.cs"]);
+  assert.equal(p.flags.get("--strict"), true);
 });
 
 test("--format values are validated, not passed through blind (#24)", () => {
