@@ -101,10 +101,20 @@ export async function git(repo: string, args: string[]): Promise<ExecResult> {
   return exec("git", args, repo);
 }
 
+/**
+ * Root of the per-repo caches: ~/.impact, or IMPACT_CACHE_DIR when set. The
+ * override is read on every call so the test suite and the benches can point
+ * a whole run at a throwaway directory (see scripts/run-tests.mjs).
+ */
+export function cacheRoot(): string {
+  const override = process.env.IMPACT_CACHE_DIR;
+  return override ? path.resolve(override) : path.join(os.homedir(), ".impact");
+}
+
 /** Cache directory for a repo, outside the repo so we never pollute or trigger watchers. */
 export function cacheDirFor(repoRoot: string): string {
   const hash = crypto.createHash("sha1").update(path.resolve(repoRoot).toLowerCase()).digest("hex").slice(0, 12);
-  return path.join(os.homedir(), ".impact", `${path.basename(repoRoot)}-${hash}`);
+  return path.join(cacheRoot(), `${path.basename(repoRoot)}-${hash}`);
 }
 
 export function toRepoRelative(repoRoot: string, file: string): string {

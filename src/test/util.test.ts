@@ -1,6 +1,8 @@
 import * as assert from "node:assert/strict";
 import { test } from "node:test";
-import { classFilter, exec, parseStatusZ, resolveDotnet, setDotnetPath } from "../core/util";
+import * as os from "node:os";
+import * as path from "node:path";
+import { cacheDirFor, cacheRoot, classFilter, exec, parseStatusZ, resolveDotnet, setDotnetPath } from "../core/util";
 import { classOf } from "../core/vstestSession";
 
 test("classOf: plain, theory args, and NUnit parameterized fixtures", () => {
@@ -17,6 +19,29 @@ test("resolveDotnet: explicit override wins; otherwise a usable value", () => {
   // Without dotnet on PATH this must fall back to a real install or the bare name.
   const resolved = resolveDotnet();
   assert.ok(resolved === "dotnet" || resolved.endsWith("dotnet") || resolved.endsWith("dotnet.exe"));
+});
+
+test("cacheDirFor: ~/.impact by default, IMPACT_CACHE_DIR when set, same leaf name either way", () => {
+  const saved = process.env.IMPACT_CACHE_DIR;
+  try {
+    delete process.env.IMPACT_CACHE_DIR;
+    const dflt = cacheDirFor("/some/Repo");
+    assert.equal(path.dirname(dflt), path.join(os.homedir(), ".impact"));
+    assert.match(path.basename(dflt), /^Repo-[0-9a-f]{12}$/);
+
+    process.env.IMPACT_CACHE_DIR = path.join(os.tmpdir(), "impact-cache-override");
+    assert.equal(cacheRoot(), path.join(os.tmpdir(), "impact-cache-override"));
+    const moved = cacheDirFor("/some/Repo");
+    assert.equal(path.dirname(moved), path.join(os.tmpdir(), "impact-cache-override"));
+    assert.equal(path.basename(moved), path.basename(dflt));
+
+    // Empty means unset, not "the current directory".
+    process.env.IMPACT_CACHE_DIR = "";
+    assert.equal(cacheDirFor("/some/Repo"), dflt);
+  } finally {
+    if (saved === undefined) delete process.env.IMPACT_CACHE_DIR;
+    else process.env.IMPACT_CACHE_DIR = saved;
+  }
 });
 
 test("exec: abort signal cancels the child promptly", async () => {
