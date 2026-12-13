@@ -56,24 +56,16 @@ export async function acquireShadowLock(
 }
 
 /**
- * Holder hand-over record (`impact serve`): every outermost shadow-lock
- * acquisition reads `shadow.lock.last` (the stamp the PREVIOUS holder left)
- * and writes its own random stamp there, while holding the lock. A process
- * that keeps warm state across acquisitions (the daemon's testhosts and
- * hot-patch baselines) checks that each acquisition's predecessor was
- * itself; anything else means another process had the shadow in between
- * (built, re-synced, moved HEAD) and the warm state may no longer match
- * the dlls on disk.
+ * Holder hand-over record: every outermost shadow-lock acquisition reads
+ * `shadow.lock.last` (the stamp the PREVIOUS holder left) and writes its own
+ * random stamp there, while holding the lock. When the stamp found is not
+ * the one this process wrote at its previous acquisition, another process
+ * had the shadow in between (built, re-synced, moved HEAD), and warm state
+ * kept across acquisitions (testhosts, hot-patch baselines) may no longer
+ * match the dlls on disk. This process counts such hand-overs; callers keep
+ * a ForeignShadowWatch and drop their warm state when the count moved.
  */
-export interface LockHandover {
-  /** Stamp found in shadow.lock.last at acquisition (null: none). */
-  previous: string | null;
-  /** Stamp this acquisition wrote. */
-  own: string;
-}
-
-const MAX_HANDOVERS = 64;
-const handovers = new Map<string, { list: LockHandover[]; truncated: boolean }>();
+const chains = new Map<string, { lastOwn?: string; foreign: number; lastForeign?: string }>();
 
 function stampHolder(file: string): void {
   const last = `${file}.last`;
@@ -89,25 +81,41 @@ function stampHolder(file: string): void {
   } catch {
     /* best effort: a missing stamp only makes the next check fail safe */
   }
-  const h = handovers.get(file) ?? { list: [], truncated: false };
-  h.list.push({ previous, own });
-  if (h.list.length > MAX_HANDOVERS) {
-    h.list.shift();
-    h.truncated = true;
+  const c = chains.get(file) ?? { foreign: 0 };
+  // The first acquisition of this process is its baseline: it has no warm
+  // state yet that someone else could have invalidated.
+  if (c.lastOwn !== undefined && previous !== c.lastOwn) {
+    c.foreign++;
+    c.lastForeign = previous ?? "unknown";
   }
-  handovers.set(file, h);
+  c.lastOwn = own;
+  chains.set(file, c);
 }
 
 /**
- * Drain this process's shadow-lock hand-overs since the last call, oldest
- * first. `truncated` means some were dropped (more than MAX_HANDOVERS
- * acquisitions in between): callers must treat the chain as broken.
+ * Notices other processes holding the shadow lock between this process's
+ * own acquisitions. Create it when warm state is first built (or any time:
+ * it starts from the current count); `check()` returns why the warm state
+ * is suspect, once per foreign hand-over batch, or null.
  */
-export function drainShadowLockHandovers(repoRoot: string): { list: LockHandover[]; truncated: boolean } {
-  const file = path.join(cacheDirFor(repoRoot), "shadow.lock");
-  const h = handovers.get(file) ?? { list: [], truncated: false };
-  handovers.delete(file);
-  return h;
+export class ForeignShadowWatch {
+  private seen: number;
+  private readonly file: string;
+
+  constructor(repoRoot: string) {
+    this.file = path.join(cacheDirFor(repoRoot), "shadow.lock");
+    this.seen = chains.get(this.file)?.foreign ?? 0;
+  }
+
+  check(): string | null {
+    const c = chains.get(this.file);
+    if (!c || c.foreign === this.seen) return null;
+    const n = c.foreign - this.seen;
+    this.seen = c.foreign;
+    const pid = (c.lastForeign ?? "unknown").split(":")[0];
+    return `another process (${pid === "unknown" ? "unknown" : `pid ${pid}`}) held the shadow lock` +
+      (n > 1 ? ` (${n} times)` : "") + " since the last run";
+  }
 }
 
 /**

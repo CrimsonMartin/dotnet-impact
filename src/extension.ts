@@ -16,10 +16,12 @@ import { MtpSessionRunner } from "./core/mtpSession";
 import { ExternalChangeBatcher } from "./core/externalWatch";
 import { LiveTesting } from "./core/liveTesting";
 import { HotPatcher } from "./core/hotpatch";
-import { waitForShadowLock, withShadowLock } from "./core/lock";
+import { ForeignShadowWatch, waitForShadowLock, withShadowLock } from "./core/lock";
 import { SessionRunner } from "./core/vstestSession";
 
 let runner: Runner | undefined;
+/** Other processes (`impact serve`, a CLI run) holding the shadow between our runs. */
+let foreignShadow: ForeignShadowWatch | undefined;
 let controller: vscode.TestController | undefined;
 let externalBatcher: ExternalChangeBatcher | undefined;
 let statusBar: vscode.StatusBarItem;
@@ -53,6 +55,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   // machine never got a fast path).
   output = vscode.window.createOutputChannel("Impact");
   runner = new Runner(repoRoot);
+  foreignShadow = new ForeignShadowWatch(repoRoot);
   runner.logSink = (m) => output.appendLine(m);
   // Self-tuning map (#31): learned binding edges extend static closures at
   // selection time. Safe direction only (adds tests, never removes).
@@ -735,6 +738,15 @@ async function doRun(
     return;
   }
   try {
+    // Another process (impact serve, a CLI run, build-map) had the shadow
+    // since our last acquisition: it may have rebuilt the dlls under our warm
+    // testhosts and hot-patch baselines. Drop them, as the daemon does; this
+    // run then builds what is behind and starts fresh hosts.
+    const foreign = foreignShadow?.check();
+    if (foreign) {
+      output.appendLine(`${foreign} — warm test processes released; this run builds`);
+      runner!.releaseWarmProcesses();
+    }
     // prepare() re-mirrors the real repo's uncommitted state every time, so a
     // run cancelled mid-build (pause, newer save) needs no special recovery.
     await runner!.prepare();
