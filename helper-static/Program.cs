@@ -42,6 +42,9 @@ static double TicksMs(long a, long b) => (b - a) * 1000.0 / System.Diagnostics.S
 static void LogPhase(string name, double ms) => Console.Error.WriteLine($"[phase] {name}: {ms:F1}ms");
 var JsonOpts = new JsonSerializerOptions { PropertyNameCaseInsensitive = true };
 
+// Test listing from metadata (see TestLister.cs): its own mode, no map involved.
+if (args.Length == 2 && args[0] == "--list-tests") return TestLister.Run(args[1]);
+
 string? repoRoot = null, assembliesPath = null;
 var godPercent = 30; // cap expansion through types referenced by >=N% of all types
 var serve = false;
