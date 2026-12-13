@@ -53,7 +53,13 @@ const HEAVY_DIRS = ["shadow", "coverage-warm", "binlogs", "hotpatch-hosts"];
 const BUILD_STATE_FILES = ["binlogs.json", "build-stamp.json", "own-stamps.json", "overlay-manifest.json"];
 
 /** What takes time to relearn; a cache holding any of it is never treated as junk. */
-const LEARNED_STATE = ["impact-map.json", "learned-bindings.json", "discovery-cache.json"];
+const LEARNED_STATE = [
+  "impact-map.json",
+  "learned-bindings.json",
+  "discovery-cache.json",
+  "locate-cache.json",
+  "staticmap-stamp.json",
+];
 /** Budget eviction ignores caches with less rebuildable content than this. */
 const BUDGET_MIN_EVICT_BYTES = 1024 * 1024;
 /**
@@ -327,6 +333,12 @@ export async function diskUsage(p: string, seen: Set<string> = new Set()): Promi
   return total;
 }
 
+/** Pid from a per-process transient input file name (`testlist-input-<pid>.json`), else undefined. */
+function transientInputPid(entry: string): number | undefined {
+  const m = entry.match(/^testlist-input-(\d+)\.json$/);
+  return m ? Number(m[1]) : undefined;
+}
+
 function isHeavy(entry: string): boolean {
   return HEAVY_DIRS.includes(entry) || entry.endsWith("-bin");
 }
@@ -569,7 +581,8 @@ async function removeHeavyParts(root: string, cacheDir: string): Promise<void> {
   }
   for (const name of names) {
     if (name === "shadow") continue;
-    if (isHeavy(name) || BUILD_STATE_FILES.includes(name)) await removeInside(root, path.join(cacheDir, name));
+    if (isHeavy(name) || BUILD_STATE_FILES.includes(name) || transientInputPid(name) !== undefined)
+      await removeInside(root, path.join(cacheDir, name));
   }
 }
 
@@ -748,6 +761,18 @@ export async function findUnusedInCache(repoRoot: string): Promise<Array<{ path:
     } catch {
       /* vanished */
     }
+  }
+
+  // Per-process inputs (testlist-input-<pid>.json) left behind by a process that is gone.
+  let top: string[] = [];
+  try {
+    top = await fsp.readdir(cacheDir);
+  } catch {
+    /* vanished */
+  }
+  for (const f of top) {
+    const pid = transientInputPid(f);
+    if (pid !== undefined && pid !== process.pid && !pidAlive(pid)) await note(path.join(cacheDir, f), "input file of a process that has exited");
   }
 
   // binlogs / complogs of projects that are gone.

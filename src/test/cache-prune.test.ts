@@ -179,6 +179,8 @@ test("stale tiers: heavy parts go after staleDays (worktree deregistered), every
   own(repo);
   const shadow = addShadow(repo);
   const cache = fillCache(repo);
+  for (const f of ["locate-cache.json", "staticmap-stamp.json", "testlist-input-2147483646.json"])
+    fs.writeFileSync(path.join(cache, f), "{}");
   assert.match(worktrees(repo), /shadow/);
 
   // Not stale yet.
@@ -187,9 +189,9 @@ test("stale tiers: heavy parts go after staleDays (worktree deregistered), every
 
   const report = (await pruneCaches({ now: Date.now() + 31 * DAY }))!;
   assert.equal(report.actions.find((a) => a.cache.dir === cache)!.reason, "stale");
-  for (const gone of ["shadow", "coverage-warm", "binlogs", "helper-bin", "binlogs.json", "own-stamps.json"])
+  for (const gone of ["shadow", "coverage-warm", "binlogs", "helper-bin", "binlogs.json", "own-stamps.json", "testlist-input-2147483646.json"])
     assert.ok(!fs.existsSync(path.join(cache, gone)), `${gone} removed`);
-  for (const kept of ["impact-map.json", "learned-bindings.json", "discovery-cache.json", "cache-meta.json"])
+  for (const kept of ["impact-map.json", "learned-bindings.json", "discovery-cache.json", "cache-meta.json", "locate-cache.json", "staticmap-stamp.json"])
     assert.ok(fs.existsSync(path.join(cache, kept)), `${kept} kept`);
   assert.doesNotMatch(worktrees(repo), /shadow/, "no stale worktree registration in the source repo");
   assert.ok(!fs.existsSync(path.join(cache, "shadow.lock")), "lock released");
@@ -435,12 +437,14 @@ test("tidy current repo: dead coverage copies, build logs and target frameworks 
   fs.writeFileSync(path.join(cache, "coverage-warm", "bin", liveKey, ".impact-cov-stamp"), "stamp");
   fs.utimesSync(path.join(cache, "coverage-warm", "bin", abandonedKey), old, old);
   fs.mkdirSync(path.join(cache, "binlogs"));
+  for (const f of ["testlist-input-2147483646.json", `testlist-input-${process.pid}.json`]) fs.writeFileSync(path.join(cache, f), "[]");
   for (const f of ["A.binlog", "A.complog", "Gone.binlog", "Gone.complog", "notes.txt"])
     fs.writeFileSync(path.join(cache, "binlogs", f), "x");
 
   const found = (await findUnusedInCache(repo)).map((u) => path.relative(cache, u.path).split(path.sep).join("/")).sort();
   assert.deepEqual(found, [
     "binlogs/Gone.binlog",
+    "testlist-input-2147483646.json",
     "binlogs/Gone.complog",
     `coverage-warm/bin/${abandonedKey}`,
     "coverage-warm/bin/deadbeef",
@@ -451,18 +455,19 @@ test("tidy current repo: dead coverage copies, build logs and target frameworks 
   ].sort());
 
   const dry = (await pruneCaches({ currentRepo: repo, dryRun: true }))!;
-  assert.equal(dry.current.items.length, 8);
+  assert.equal(dry.current.items.length, 9);
   assert.ok(fs.existsSync(path.join(cache, "coverage-warm", "bin", "deadbeef")));
 
   const report = (await pruneCaches({ currentRepo: repo }))!;
-  assert.equal(report.current.items.length, 8);
-  assert.match(report.summary, /8 unused in this repo/);
+  assert.equal(report.current.items.length, 9);
+  assert.match(report.summary, /9 unused in this repo/);
   for (const rel of found) assert.ok(!fs.existsSync(path.join(cache, rel)), `${rel} removed`);
   for (const rel of [
     `coverage-warm/bin/${liveKey}/A.dll`,
     "binlogs/A.binlog",
     "binlogs/A.complog",
     "binlogs/notes.txt",
+    `testlist-input-${process.pid}.json`,
     "shadow/src/A/bin/Debug/net8.0/A.dll",
     "shadow/src/A/bin/Debug/net7.0/A.dll",
     "shadow/src/A/bin/Debug/not-a-tfm/A.dll",
