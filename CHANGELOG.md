@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.1
+
+- No functional changes. The npm package `dotnet-impact` is now published from the release workflow through npm trusted publishing (OIDC), with no stored token.
+
 ## 0.6.0
 
 - `impact --version` (also `-v`, `version`) prints the package version, and `impact --help` prints usage and exits 0.
