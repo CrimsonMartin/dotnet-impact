@@ -35,6 +35,26 @@ export function classOf(fqn: string): string {
   return lastDot > 0 ? fqn.slice(0, lastDot) : fqn;
 }
 
+/** Message type that only a vstest.console with the test-session API contains. */
+const SESSION_API_MARKER = Buffer.from("TestSession.StartTestSession", "utf16le");
+
+/**
+ * Whether the vstest.console at `vstestDll` can keep warm testhosts
+ * (StartTestSession). vstest 18.10 removed the API (the .NET 11 SDK ships
+ * 18.12): it logs the request as an invalid message and never answers it.
+ */
+export function vstestSupportsSessions(vstestDll: string): boolean {
+  try {
+    const lib = path.join(path.dirname(vstestDll), "Microsoft.TestPlatform.CommunicationUtilities.dll");
+    return fs.readFileSync(lib).includes(SESSION_API_MARKER);
+  } catch {
+    return true; // unknown layout: the helper's bounded session start decides
+  }
+}
+
+/** Longer than the helper's own limits (session start + 10 min run), so it fires only when the helper is stuck. */
+const RUN_TIMEOUT_MS = 13 * 60 * 1000;
+
 /**
  * Persistent test runner: builds and manages the shipped C# helper, which
  * keeps vstest.console + pre-warmed testhost sessions alive between runs so
@@ -79,6 +99,9 @@ export class SessionRunner {
   private async findVstestConsole(): Promise<string | undefined> {
     const res = await exec("dotnet", ["--list-sdks"], this.repoRoot);
     // lines like: "10.0.400 [/home/user/.dotnet/sdk]"
+    // The newest SDK's. When it has no test sessions, start() swaps in a
+    // NuGet-restored vstest.console instead of an older installed SDK's:
+    // those cannot read the runtimeconfig.dev.json a .NET 11 SDK build writes.
     let best: { version: string; p: string } | undefined;
     for (const line of res.stdout.split(/\r?\n/)) {
       const m = line.match(/^(\d+\.\d+\.\d+[^ ]*) \[(.+)\]$/);
@@ -90,7 +113,17 @@ export class SessionRunner {
     return best?.p;
   }
 
-  private async buildHelper(): Promise<string | undefined> {
+  /** The session-capable vstest.console a `bundleVstest` helper build recorded, if it is still on disk. */
+  private bundledVstest(): string | undefined {
+    try {
+      const p = fs.readFileSync(path.join(this.helperBinDir(), "vstest-console-path.txt"), "utf8").trim();
+      return p && fs.existsSync(p) && vstestSupportsSessions(p) ? p : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private async buildHelper(bundleVstest = false): Promise<string | undefined> {
     const bin = this.helperBinDir();
     const dll = path.join(bin, "ImpactRunner.dll");
     const stamp = path.join(bin, ".source-stamp");
@@ -98,14 +131,26 @@ export class SessionRunner {
       fs.readFileSync(path.join(this.helperSrcDir, "Program.cs"), "utf8") +
       fs.readFileSync(path.join(this.helperSrcDir, "ImpactRunner.csproj"), "utf8");
     try {
-      if (fs.existsSync(dll) && fs.readFileSync(stamp, "utf8") === hash(src)) return dll;
+      const current = fs.existsSync(dll) && fs.readFileSync(stamp, "utf8") === hash(src);
+      if (current && (!bundleVstest || this.bundledVstest())) return dll;
     } catch {
       /* rebuild */
     }
     this.log("building persistent test runner helper (one-time)…");
     const res: ExecResult = await exec(
       "dotnet",
-      ["build", path.join(this.helperSrcDir, "ImpactRunner.csproj"), "-c", "Release", "-o", bin, "--nologo", "-v", "quiet"],
+      [
+        "build",
+        path.join(this.helperSrcDir, "ImpactRunner.csproj"),
+        "-c",
+        "Release",
+        "-o",
+        bin,
+        "--nologo",
+        "-v",
+        "quiet",
+        ...(bundleVstest ? ["-p:ImpactBundleVstest=true"] : []),
+      ],
       this.helperSrcDir,
       5 * 60 * 1000
     );
@@ -131,16 +176,32 @@ export class SessionRunner {
     try {
       this.disposed = false;
       this.buffer = ""; // a killed helper may have left a partial line behind
-      const vstest = await this.findVstestConsole();
+      let vstest = await this.findVstestConsole();
       if (!vstest) {
         this.log("no vstest.console.dll found in any SDK; persistent sessions off");
         this.broken = true; // structural: no retry will change this
         return false;
       }
-      const dll = await this.buildHelper();
+      const bundle = !vstestSupportsSessions(vstest);
+      if (bundle) {
+        this.log(
+          `${vstest} has no test-session API (removed in vstest 18.10; the .NET 11 SDK ships 18.12); ` +
+            "using Microsoft.TestPlatform.Portable 18.9.0 from NuGet for warm test hosts"
+        );
+      }
+      const dll = await this.buildHelper(bundle);
       if (!dll) {
         this.broken = true; // structural: helper source doesn't build here
         return false;
+      }
+      if (bundle) {
+        const bundled = this.bundledVstest();
+        if (!bundled) {
+          this.log("no vstest.console with test sessions available; persistent sessions off, runs use dotnet test");
+          this.broken = true; // structural: without sessions the helper would only hang
+          return false;
+        }
+        vstest = bundled;
       }
       if (this.disposed) return false; // disposed while we were building
       const dotnet = resolveDotnet();
@@ -164,7 +225,12 @@ export class SessionRunner {
       this.proc.stderr!.on("data", (d: Buffer) => {
         this.stderrTail = [...this.stderrTail, d.toString()].slice(-20);
       });
-      this.proc.on("exit", () => {
+      this.proc.on("exit", (code) => {
+        if (code === 4) {
+          // Helper's exit code for "vstest.console never answered StartTestSession".
+          this.log("vstest.console does not support test sessions; persistent sessions off, runs use dotnet test");
+          this.broken = true;
+        }
         this.ready = false;
         this.proc = undefined;
         // Reject anything in flight; callers fall back.
@@ -267,11 +333,25 @@ export class SessionRunner {
       signal?.addEventListener("abort", onAbort, { once: true });
       this.sessionDlls.add(dll);
       this.send({ id, cmd: "run", dll, filter });
-      const res = await done;
+      let timer: NodeJS.Timeout | undefined;
+      const res = await Promise.race([
+        done,
+        new Promise<{ ok: boolean; error?: string }>((resolve) => {
+          timer = setTimeout(() => resolve({ ok: false, error: "session helper did not answer" }), RUN_TIMEOUT_MS);
+        }),
+      ]);
+      clearTimeout(timer);
+      if (this.pending.delete(id)) {
+        // Still pending means the timer won: the helper is stuck. Kill it; the next run respawns it.
+        this.log(`session helper gave no answer for ${RUN_TIMEOUT_MS / 60_000} min; killing it`);
+        this.dispose(true);
+      }
       signal?.removeEventListener("abort", onAbort);
       if (signal?.aborted) return null;
       if (!res.ok && tests.length === 0) {
-        this.log(`session run failed (${res.error ?? "unknown"}); falling back`);
+        // The reason is in what vstest reported for this run or on the helper's stderr.
+        const detail = [...logs, this.stderrTail.join("")].join("\n").trim().slice(0, 1500);
+        this.log(`session run failed (${res.error ?? "unknown"}); falling back${detail ? `\n${detail}` : ""}`);
         return null;
       }
       // Zero matches must not read as green (dotnet test fails on a stale
