@@ -266,6 +266,8 @@ export interface DelegateOptions {
    */
   worthStarting?: () => Promise<boolean>;
   idleMinutes?: number;
+  /** `live` progress lines (the automatic map build), relayed as they arrive rather than replayed. */
+  onLiveProgress?: (line: string) => void;
   /** Notes about the daemon itself (never results); default stderr. */
   note?: (s: string) => void;
 }
@@ -339,7 +341,8 @@ export async function delegateRun(repoRoot: string, opts: ExecuteRunOptions, d: 
           queueDeadline = null;
           break;
         case "progress":
-          progress.push(m.line);
+          if (m.live && d.onLiveProgress) d.onLiveProgress(m.line);
+          else progress.push(m.line);
           break;
         case "done":
           // An internal error inside the daemon says nothing about the code

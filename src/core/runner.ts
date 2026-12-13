@@ -333,12 +333,18 @@ export class Runner {
    */
   private async buildForDiscovery(
     dirty: Array<{ p: ProjectInfo; rel: string }>,
-    opts: { onPhase?: (message: string) => void; buildImpl?: (csprojAbs: string) => Promise<void> }
+    opts: {
+      onPhase?: (message: string) => void;
+      buildImpl?: (csprojAbs: string) => Promise<void>;
+      shouldCancel?: () => boolean;
+    }
   ): Promise<Set<string>> {
+    const cancelled = () => opts.shouldCancel?.() === true;
     const failed = new Set<string>();
     if (opts.buildImpl) {
       let n = 0;
       for (const d of dirty) {
+        if (cancelled()) break;
         opts.onPhase?.(`building ${d.p.name} (${++n}/${dirty.length})`);
         await opts.buildImpl(this.shadowPath(d.p.csproj));
       }
@@ -363,12 +369,14 @@ export class Runner {
       if (!slnOk) {
         let n = 0;
         for (const d of dirty) {
+          if (cancelled()) break;
           opts.onPhase?.(`building ${d.p.name} (${++n}/${dirty.length})`);
           await plainBuild(this.shadowPath(d.p.csproj));
         }
       }
     }
     for (const d of dirty) {
+      if (cancelled()) break;
       if (failed.has(d.rel) || this.findTestDlls(d.rel).length > 0) continue;
       opts.onPhase?.(`building ${d.p.name}`);
       await plainBuild(this.shadowPath(d.p.csproj));
@@ -406,6 +414,12 @@ export class Runner {
       buildImpl?: (csprojAbs: string) => Promise<void>;
       /** Test seam: replaces the metadata listing helper. */
       listImpl?: MetadataLister;
+      /**
+       * Polled between builds and listings: true stops starting new ones
+       * (`impact run`'s automatic map build under --timeout). What finished
+       * is cached as usual, so the next call resumes from there.
+       */
+      shouldCancel?: () => boolean;
     } = {}
   ): Promise<Record<string, string[]>> {
     if (!this.shadow) await this.prepare();
@@ -478,7 +492,7 @@ export class Runner {
       Array.from({ length: Math.min(Math.max(1, opts.parallel ?? 4), slow.length) }, async () => {
         for (;;) {
           const i = next++;
-          if (i >= slow.length) return;
+          if (i >= slow.length || opts.shouldCancel?.()) return;
           const d = slow[i];
           opts.onPhase?.(`discovering ${d.p.name} (${++done}/${slow.length})`);
           try {
@@ -2658,6 +2672,7 @@ export class Runner {
       .readdirSync(this.repoRoot)
       .find((f) => f.toLowerCase().endsWith(".sln") || f.toLowerCase().endsWith(".slnx"));
     let builtOk = false;
+    if (!alreadyBuilt && wantCancel()) return { mapped: 0, failed };
     if (alreadyBuilt) {
       opts.onPhase?.("solution up-to-date (source stamp unchanged) — skipping build");
       builtOk = true;

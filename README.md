@@ -113,8 +113,8 @@ tree (everything uncommitted).
 Exit codes are the contract: 0 pass/nothing affected, 1 test or build failure,
 2 usage, 3 not verified (with `--strict`).
 Infrastructure never blocks a commit — no map yet or shadow busy warns and
-exits 0. Full reference: [docs/cli.md](docs/cli.md). Pre-commit via lint-staged (`{ "*.cs": "impact run" }`) or a plain
-hook with `impact run --staged`.
+exits 0. Full reference: [docs/cli.md](docs/cli.md). Pre-commit via lint-staged (`{ "*.cs": "impact run --no-build-map" }`) or a plain
+hook with `impact run --staged --no-build-map`.
 
 For an AI coding agent, `impact run <files>` after each edit gives sub-minute
 feedback scoped to the blast radius of the change. Put that in your repo's

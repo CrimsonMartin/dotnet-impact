@@ -17,6 +17,7 @@ impact build-map [--refresh] [--parallel <n>] [--if-missing]
 impact affected  [file ...] [--base <ref>] [--staged] [--format lines|json]
 impact run       [file ...] [--base <ref>] [--staged] [--strict|--ci]
                  [--format text|json] [--timeout <s>] [--wait-lock <s>] [--daemon|--no-daemon]
+                 [--no-build-map]
 impact status
 impact doctor    [--format text|json]
 impact cache     <status|prune|clear> [--dry-run] [--stale-days <n>] [--max-size-gb <n>]
@@ -82,7 +83,7 @@ A run is **not verified** when tests that should have run did not run:
 
 | `reason` | When |
 |---|---|
-| `no-map` | there is no impact map yet; run `impact build-map` first |
+| `no-map` | there is no impact map, and the run did not build one: the automatic map build is off (`--no-build-map`, `IMPACT_NO_AUTO_MAP=1`), or the repository has no test projects; run `impact build-map` |
 | `lock-busy` | another impact process held the shadow worktree past `--wait-lock` |
 | `timeout` | `--timeout` ran out |
 | `interrupted` | SIGINT/SIGTERM (exit 130/143 regardless of `--strict`) |
@@ -103,11 +104,74 @@ means "find out why nothing ran" (`impact doctor`).
 
 Changed in this release: `--ci` used to exit 1 for a missing map or a busy
 lock, so those looked the same as a test failure. They now exit 3. Under
-`--strict`, internal errors also exit 3 instead of 1.
+`--strict`, internal errors also exit 3 instead of 1. A missing map no
+longer stops a run at all unless the automatic map build is switched off
+(below).
 
 "Nothing affected" counts as verified. A clean tree, or a change no test
 depends on, exits 0 even under `--strict`, and needs neither the map nor the
-lock.
+lock. (Without a map, "a change no test depends on" can only be decided
+after the map is built; a clean tree is decided at once.)
+
+### First run in a checkout: the automatic map build
+
+A checkout that has no impact map yet (a fresh clone, or a new `git
+worktree`, which gets its own cache) used to report `not-verified`/`no-map`
+until someone ran `impact build-map`. Now `impact run` builds the map itself
+and then runs as usual, so the first run returns a real `passed`, `failed`
+or `build-failed`:
+
+1. It checks what a build needs first (a `dotnet`, a commit to build).
+2. It takes the shadow lock and creates the shadow worktree. A new cache
+   is seeded from another checkout of the same repository when there is
+   one ([worktrees.md](worktrees.md); `IMPACT_SEED=0` and
+   `IMPACT_SEED_BUILD=0` apply as everywhere). If the seeded map has no row
+   left to recompute, the build step is skipped.
+3. Otherwise it discovers the tests and builds the map exactly as
+   `impact build-map` does.
+4. It selects the affected tests from the new map and runs them, under the
+   same lock.
+
+This is a one-time cost of about a solution build plus test discovery
+(seconds on a small repository, minutes on a large one). Progress goes to
+stderr, never to stdout, also with `--format json`, so an agent sees that a
+map build is happening and how far it is:
+
+```
+impact: no impact map for this checkout yet; building it once before running tests (5 projects, 1 test projects). ...
+impact map [0s]: preparing the shadow worktree (seeded from another checkout of this repository when there is one)
+impact map [0s]: discovering tests in 1/1 changed projects
+impact map [12s]: building solution Bench.sln
+impact map [19s]: computing static impact map
+impact map [19s]: built: 10 test classes in 19s; running the affected tests
+```
+
+The JSON report of that run carries `autoMap` (below).
+
+- **`--timeout`** covers the map build too. If it runs out during the map
+  build, the result is `not-verified`/`timeout` with a `detail` that says
+  so, within `--timeout` + 45 s as always. Builds and test listings that
+  finished are kept, so the next `impact run` continues from there instead
+  of starting over; give the first run of a large repository a generous
+  timeout, or run `impact build-map` once.
+- **Concurrent first runs** in one checkout don't both build: the map is
+  built under the shadow lock. A second run waits for the lock up to
+  `--wait-lock` and then uses the map the first one built (or reports
+  `lock-busy`, saying the holder is most likely building the map).
+- **A compile error** does not stop the map build from finishing what it
+  can; the run then builds the affected projects and reports
+  `build-failed` with `buildErrors` (exit 1).
+- **A repository without test projects** has nothing to map: the run
+  reports `no-map` without building anything.
+- Through `impact serve` the daemon builds the map, and its map-build
+  progress lines are relayed to stderr as they happen (other progress
+  arrives with the report). `run --daemon` starts a daemon for such a run.
+- **Opting out:** `--no-build-map`, or `IMPACT_NO_AUTO_MAP=1` in the
+  environment, keeps the previous behaviour: `not-verified`/`no-map` with
+  the hint to run `impact build-map` (exit 3 under `--strict`, 0 without).
+  The hooks `impact init` generates and `impact hook claude-code` pass
+  `--no-build-map`: a commit or a per-edit hook must not wait minutes for a
+  map build ([hooks.md](hooks.md)).
 
 ### Output
 
@@ -172,6 +236,7 @@ line. This holds for every outcome, including usage errors (`reason:
 | `fallbackProjects` | test projects run in full because changed files aren't mapped |
 | `changedFiles` | the change set, repo-relative |
 | `fastPath` | `hit`, `miss` or `off` (whether the run was hot-patched). An in-process run reports `off`; a run served by `impact serve` reports any of them. It is absent when nothing was built. |
+| `autoMap` | only when this run created the checkout's impact map first: `{ "action": "built" \| "seeded", "classes": <test classes in the map>, "durationMs": <time of the map step> }`. `seeded` means a sibling checkout's map was taken over with nothing left to recompute. |
 
 The keys always appear in the order shown, with absent optional fields left
 out. Paths are repo-relative with forward slashes. A build error in a file
@@ -285,6 +350,8 @@ outside a git repository.
 | `IMPACT_CACHE_DIR` | cache root instead of `~/.impact` |
 | `IMPACT_DAEMON=1` | `impact run` starts an `impact serve` daemon when none is running (as `--daemon`) |
 | `IMPACT_NO_DAEMON=1` | `impact run` ignores a running daemon (as `--no-daemon`) |
+| `IMPACT_NO_AUTO_MAP=1` | `impact run` does not build a missing map (as `--no-build-map`) |
+| `IMPACT_SEED=0`, `IMPACT_SEED_BUILD=0` | no seeding of a new cache from a sibling checkout, or no seeding of its build outputs ([worktrees.md](worktrees.md)) |
 
 ## Recipes
 
@@ -297,10 +364,14 @@ Exit 0: verified. Exit 1: fix the failures/buildErrors in the report.
 Exit 3: tests did not run — read "reason"; `impact doctor` explains it.
 ```
 
+The first run in a new worktree builds the impact map first (minutes on a
+large repository); the timeout above may cut it off, and the next run
+continues where it stopped.
+
 **pre-commit via lint-staged** (staged file names arrive as arguments):
 
 ```jsonc
-{ "*.cs": "impact run" }
+{ "*.cs": "impact run --no-build-map" }
 ```
 
 **pre-commit.com:**
@@ -310,12 +381,15 @@ Exit 3: tests did not run — read "reason"; `impact doctor` explains it.
   hooks:
     - id: impact
       name: impact
-      entry: impact run
+      entry: impact run --no-build-map
       language: system
       files: \.cs$
 ```
 
-**Plain pre-commit hook:** `impact run --staged`
+**Plain pre-commit hook:** `impact run --staged --no-build-map`
+
+Hooks pass `--no-build-map` so that a commit never waits for a checkout's
+first map build; without a map they warn and let the commit through.
 
 **pre-push hook** that gates on a verified result:
 
@@ -357,4 +431,5 @@ impact run --strict --format json --timeout 280 --wait-lock 120
   never touch the shadow at the same time.
 - **Embedding.** `core/cliRun.ts` exports `executeRun(runner, opts)`, which
   returns the report above without touching the console or the process, so a
-  long-lived host can run it on a warm `Runner`.
+  long-lived host can run it on a warm `Runner`. The automatic map build is
+  off there unless `opts.autoMap` is set (the CLI sets it).

@@ -6,7 +6,9 @@
  *   impact build-map [--refresh] [--parallel <n>] [--if-missing]   build/refresh the impact map
  *   impact affected [file ...] [--base <ref>] [--staged] [--format lines|json]
  *   impact run [file ...] [--base <ref>] [--staged] [--strict] [--format text|json]
- *              [--timeout <s>] [--wait-lock <s>]                    run affected tests
+ *              [--timeout <s>] [--wait-lock <s>] [--no-build-map]   run affected tests
+ *              (builds the map first when the checkout has none, unless
+ *              --no-build-map or IMPACT_NO_AUTO_MAP=1)
  *   impact status
  *   impact doctor [--format text|json]                              why a run was not verified
  *   impact cache <status|prune|clear> [--dry-run]                  cache usage / cleanup (core/cacheCli.ts)
@@ -25,7 +27,7 @@
  *   0 verified pass, or nothing affected
  *   1 affected tests failed, or the build failed
  *   2 usage
- *   3 NOT VERIFIED (no map, lock not acquired, timeout, no dotnet, internal
+ *   3 NOT VERIFIED (no map with --no-build-map, lock not acquired, timeout, no dotnet, internal
  *     error), under --strict (alias --ci) only. Without --strict a
  *     not-verified run warns on stderr and exits 0 so infrastructure never
  *     blocks a commit; internal errors keep exit 1 there.
@@ -62,6 +64,7 @@ const USAGE =
   "usage: impact <build-map|affected|run|status|doctor> [file ...] " +
   "[--base <ref>] [--staged] [--refresh] [--parallel <n>] " +
   "[--if-missing] [--format lines|text|json] [--strict] [--timeout <s>] [--wait-lock <s>] [--daemon|--no-daemon]\n" +
+  "       [--no-build-map]\n" +
   "       impact cache <status|prune|clear> [--dry-run] [--stale-days <n>] [--max-size-gb <n>]\n" +
   "       impact serve [--idle-minutes <n>] [--detach|--stop|--status]\n" +
   "       impact init [--git-hook pre-commit|pre-push] [--lint-staged] [--pre-commit-config]\n" +
@@ -89,6 +92,11 @@ function writeOut(text: string): Promise<void> {
       resolve();
     }
   });
+}
+
+/** IMPACT_NO_AUTO_MAP=1 (also true/yes/on) switches the automatic map build off. */
+function envOff(v: string | undefined): boolean {
+  return ["1", "true", "yes", "on"].includes((v ?? "").trim().toLowerCase());
 }
 
 async function findRepoRoot(cwd: string): Promise<string> {
@@ -229,7 +237,7 @@ function renderHuman(r: RunReport, strict: boolean, cliFlag: string): void {
     default: {
       const why =
         r.reason === "no-map"
-          ? "no impact map yet — run `impact build-map` first"
+          ? r.detail ?? "no impact map yet"
           : r.reason === "lock-busy"
             ? "another impact process holds the shadow worktree"
             : r.detail ?? "not verified";
@@ -275,6 +283,8 @@ async function runCommand(
     }
   }
 
+  // Build the map first when the checkout has none (cliRun.ts autoBuildMap).
+  const autoMap = !parsed.flags.has("--no-build-map") && !envOff(process.env.IMPACT_NO_AUTO_MAP);
   const ctrl = new AbortController();
   const timeoutS = parsed.flags.has("--timeout") ? secondsValue(parsed.flags.get("--timeout") as string) : undefined;
   const waitLockS = parsed.flags.has("--wait-lock")
@@ -310,6 +320,7 @@ async function runCommand(
     staged,
     signal: ctrl.signal,
     waitLockMs: waitLockS * 1000,
+    autoMap,
     onProgress: (line) => process.stderr.write(`${line}\n`),
   });
   // A run that ignores the abort (a hung non-abortable step) still ends

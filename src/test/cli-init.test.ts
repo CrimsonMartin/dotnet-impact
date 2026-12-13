@@ -106,11 +106,11 @@ test("mergeClaudeSettings keeps foreign settings and hooks, updates its own entr
 
 test("mergeLintStaged adds the task once and composes with an existing glob task", () => {
   const glob = "*.{cs,csproj,props,targets,sln,slnx}";
-  assert.deepEqual(mergeLintStaged({ "*.js": "eslint" }, "impact"), { "*.js": "eslint", [glob]: "impact run" });
+  assert.deepEqual(mergeLintStaged({ "*.js": "eslint" }, "impact"), { "*.js": "eslint", [glob]: "impact run --no-build-map" });
   const once = mergeLintStaged({}, "impact");
   assert.deepEqual(mergeLintStaged(once, "impact"), once);
   assert.deepEqual(mergeLintStaged({ [glob]: "dotnet format --include" }, "impact"), {
-    [glob]: ["dotnet format --include", "impact run"],
+    [glob]: ["dotnet format --include", "impact run --no-build-map"],
   });
 });
 
@@ -120,10 +120,10 @@ test("mergePreCommitConfig appends under repos with the file's indentation, refu
   assert.ok(merged.startsWith(existing));
   assert.match(merged, /^# impact:begin/m);
   assert.match(merged, /^- repo: local$/m);
-  assert.match(merged, /entry: impact run$/m);
+  assert.match(merged, /entry: impact run --no-build-map$/m);
   assert.match(merged, /require_serial: true/);
   assert.equal(mergePreCommitConfig(merged, "impact"), merged, "idempotent");
-  assert.match(mergePreCommitConfig(merged, "npx --yes dotnet-impact")!, /entry: npx --yes dotnet-impact run$/m);
+  assert.match(mergePreCommitConfig(merged, "npx --yes dotnet-impact")!, /entry: npx --yes dotnet-impact run --no-build-map$/m);
   assert.equal(mergePreCommitConfig("repos:\n  - repo: x\nci:\n  autofix: false\n", "impact"), undefined);
   assert.equal(mergePreCommitConfig("default_stages: [commit]\n", "impact"), undefined);
   assert.match(mergePreCommitConfig(undefined, "impact")!, /^repos:\n {2}# impact:begin/);
@@ -193,10 +193,10 @@ test("impact init end to end: dry run writes nothing, second run is a no-op, use
     assert.equal(settings.hooks.PostToolUse[0].hooks[0].command, "impact hook claude-code --timeout 240");
     const pkg = JSON.parse(after["package.json"]);
     assert.equal(pkg["lint-staged"]["*.md"], "prettier --write");
-    assert.equal(pkg["lint-staged"]["*.{cs,csproj,props,targets,sln,slnx}"], "impact run");
+    assert.equal(pkg["lint-staged"]["*.{cs,csproj,props,targets,sln,slnx}"], "impact run --no-build-map");
     assert.ok(!(".lintstagedrc.json" in after), "package.json config is used when present");
     assert.match(after["AGENTS.md"], /impact run <edited files> --daemon --strict --format json/);
-    assert.match(after[path.join(".git", "hooks", "pre-push")], /^exec impact run$/m);
+    assert.match(after[path.join(".git", "hooks", "pre-push")], /^exec impact run --no-build-map$/m);
     if (process.platform !== "win32") {
       assert.ok(fs.statSync(path.join(root, ".git", "hooks", "pre-push")).mode & 0o100, "hook is executable");
     }
@@ -230,7 +230,7 @@ test("impact init honours core.hooksPath", async () => {
     execFileSync("git", ["config", "core.hooksPath", ".githooks"], { cwd: root });
     const r = await init(root, ["--git-hook", "pre-commit"]);
     assert.equal(r.code, 0, r.stderr);
-    assert.match(fs.readFileSync(path.join(root, ".githooks", "pre-commit"), "utf8"), /exec impact run --staged/);
+    assert.match(fs.readFileSync(path.join(root, ".githooks", "pre-commit"), "utf8"), /exec impact run --staged --no-build-map$/m);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

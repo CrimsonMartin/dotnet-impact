@@ -123,13 +123,15 @@ export async function executeRunServed(parsed: ParsedArgs, runner: Runner, opts:
     const served = await delegateRun(runner.repoRoot, opts, {
       autoStart,
       idleMinutes: DEFAULT_IDLE_MINUTES,
-      // A run decided before the shadow lock (no map, not a .NET repo or no
-      // test projects — both leave the map empty —, nothing affected, no
+      onLiveProgress: (line) => opts.onProgress?.(line, true),
+      // A run decided before the shadow lock (no map with the automatic map
+      // build off, not a .NET repo or no test projects, nothing affected, no
       // dotnet, no commits) gives a daemon nothing to keep warm: don't
-      // start one to idle for 15 minutes.
+      // start one to idle for 15 minutes. A run that builds the map first
+      // (needs-map) does start one: the map build runs in it.
       worthStarting: async () => {
         plan = await planRun(runner, { ...opts, onProgress: (l) => planProgress.push(l) });
-        return plan.kind === "needs-shadow";
+        return plan.kind !== "decided";
       },
     }).catch((e: Error) => {
       process.stderr.write(`impact: daemon unavailable (${e.message}); running in-process\n`);

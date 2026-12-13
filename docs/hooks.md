@@ -8,7 +8,13 @@ is never blocked on something that is not your code. Skip a hook once with
 
 Install the CLI first (`npm install -g dotnet-impact`, or use
 `npx --yes dotnet-impact` wherever `impact` appears) and build the map once
-with `impact build-map`. Every option below can be previewed with
+with `impact build-map` (or a first `impact run` by hand, which builds it).
+The generated hooks pass `--no-build-map`: `impact run` builds a missing
+map by default, which takes about a solution build plus test discovery,
+and a commit should not wait for that. Without a map a hook warns and lets
+the commit through, as before. (Hooks written by an older `impact init`
+lack the flag; re-run `impact init` with the same options to update them.
+An existing lint-staged task is kept as it is.) Every option below can be previewed with
 `--dry-run`; `impact init` never overwrites a file it did not write without
 showing the diff and being given `--force`.
 
@@ -16,9 +22,9 @@ Which selection to use:
 
 | hook | command | selects |
 |---|---|---|
-| pre-commit | `impact run --staged` | the index only |
-| pre-commit via a framework | `impact run <files>` | the files the framework passes |
-| pre-push | `impact run` | everything the branch changed (auto-detected base...HEAD) plus uncommitted edits |
+| pre-commit | `impact run --staged --no-build-map` | the index only |
+| pre-commit via a framework | `impact run --no-build-map <files>` | the files the framework passes |
+| pre-push | `impact run --no-build-map` | everything the branch changed (auto-detected base...HEAD) plus uncommitted edits |
 
 A pre-commit run is an incremental build plus the affected tests, so seconds
 to tens of seconds; if that is too slow for every commit, use pre-push.
@@ -39,7 +45,7 @@ committed `.githooks/` or husky's `.husky/`), executable:
 #!/bin/sh
 # impact:managed
 ...
-exec impact run --staged
+exec impact run --staged --no-build-map
 ```
 
 An existing hook that impact did not write is left alone; init prints the
@@ -57,7 +63,7 @@ adds a task to the `lint-staged` key of `package.json` when there is one,
 else to `.lintstagedrc.json` (created if missing):
 
 ```json
-{ "*.{cs,csproj,props,targets,sln,slnx}": "impact run" }
+{ "*.{cs,csproj,props,targets,sln,slnx}": "impact run --no-build-map" }
 ```
 
 lint-staged appends the staged files to the command, so impact runs exactly
@@ -84,7 +90,7 @@ repos:
     hooks:
       - id: impact
         name: impact (affected .NET tests)
-        entry: impact run
+        entry: impact run --no-build-map
         language: system
         files: '\.(cs|csproj|props|targets|sln|slnx)$'
         pass_filenames: true

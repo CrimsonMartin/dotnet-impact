@@ -148,6 +148,7 @@ const KEY_ORDER = [
   "fallbackProjects",
   "changedFiles",
   "fastPath",
+  "autoMap",
 ];
 
 function assertKeyOrder(obj: Record<string, unknown>): void {
@@ -180,10 +181,10 @@ const lockFile = (root: string) => path.join(cacheDirFor(root), "shadow.lock");
 // Exit codes, strict mode, JSON shape
 // ---------------------------------------------------------------------------
 
-test("no map: JSON not-verified/no-map; exit 0 by default, 3 under --strict and its --ci alias", async () => {
+test("no map with --no-build-map: JSON not-verified/no-map; exit 0 by default, 3 under --strict and its --ci alias", async () => {
   const root = scaffold();
   try {
-    const soft = await cli(root, ["run", "--format", "json", "src/Lib/A.cs"]);
+    const soft = await cli(root, ["run", "--no-build-map", "--format", "json", "src/Lib/A.cs"]);
     assert.equal(soft.code, 0);
     const r = oneJson(soft);
     assertKeyOrder(r);
@@ -193,12 +194,12 @@ test("no map: JSON not-verified/no-map; exit 0 by default, 3 under --strict and 
     assert.match(soft.stderr, /^$/, "JSON mode keeps stderr free of the human warning");
 
     for (const flag of ["--strict", "--ci"]) {
-      const strict = await cli(root, ["run", flag, "src/Lib/A.cs"]);
+      const strict = await cli(root, ["run", flag, "--no-build-map", "src/Lib/A.cs"]);
       assert.equal(strict.code, 3, `${flag}: not verified must be distinguishable from a test failure`);
       assert.match(strict.stderr, /NOT VERIFIED \(no-map\)/);
       assert.match(strict.stderr, new RegExp(`failing \\(${flag}\\)`));
     }
-    const human = await cli(root, ["run", "src/Lib/A.cs"]);
+    const human = await cli(root, ["run", "src/Lib/A.cs"], { IMPACT_NO_AUTO_MAP: "1" });
     assert.equal(human.code, 0);
     assert.match(human.stderr, /NOT VERIFIED \(no-map\).*skipping/);
     assert.equal(human.stdout, "", "nothing on stdout when nothing ran");
@@ -647,9 +648,13 @@ test("repo with no commits: affected works, run reports no-commits, build-map ex
   const root = scaffold("impact-unborn-", { commit: false });
   const fake = fakeDotnet();
   try {
-    const cold = await cli(root, ["run", "--strict", "--format", "json"]);
+    const cold = await cli(root, ["run", "--strict", "--format", "json", "--no-build-map"]);
     assert.equal(cold.code, 3);
     assert.equal(oneJson(cold).reason, "no-map");
+    // The automatic map build needs a commit to build: it says so up front.
+    const auto = await cli(root, ["run", "--strict", "--format", "json"], { IMPACT_DOTNET: fake.exe });
+    assert.equal(auto.code, 3);
+    assert.equal(oneJson(auto).reason, "no-commits");
     seedMap(root);
     const aff = await cli(root, ["affected", "--format", "json"]);
     assert.equal(aff.code, 0, aff.stderr);

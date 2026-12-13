@@ -1,10 +1,13 @@
 import * as fs from "fs";
+import * as os from "os";
 import * as path from "path";
 import type { BuildDiagnostic } from "./buildDiagnostics";
 import { cliChangeSet } from "./changeset";
 import { locateClasses, locateMethod, stripNesting } from "./locate";
 import { waitForShadowLock } from "./lock";
+import { testProjects } from "./projects";
 import type { AffectedSet, DiagnosticsEvent, RunResult, Runner } from "./runner";
+import { seedDisabledByEnv } from "./siblings";
 import { failureLocation, TestOutcome } from "./trx";
 import { cacheDirFor, git, locateDotnet, toRepoRelative } from "./util";
 
@@ -78,6 +81,20 @@ export interface RunReport {
   fallbackProjects: string[];
   changedFiles: string[];
   fastPath?: "hit" | "miss" | "off";
+  /**
+   * Present when this run created the checkout's impact map first (the
+   * checkout had none): "built" by a map build, or "seeded" from a sibling
+   * checkout's cache with nothing left to recompute. Absent otherwise.
+   */
+  autoMap?: AutoMapInfo;
+}
+
+export interface AutoMapInfo {
+  action: "built" | "seeded";
+  /** Test classes in the map afterwards. */
+  classes: number;
+  /** Wall time of the map step (seeding included). */
+  durationMs: number;
 }
 
 export interface ExecuteRunOptions {
@@ -93,8 +110,21 @@ export interface ExecuteRunOptions {
   waitLockMs?: number;
   /** false: the caller already holds the shadow lock. */
   lock?: boolean;
-  /** Progress lines (the CLI writes them to stderr). */
-  onProgress?: (line: string) => void;
+  /**
+   * When the checkout has no impact map: seed it from a sibling checkout if
+   * possible, build it, then run (instead of reporting not-verified/no-map).
+   * Off unless set; the CLI sets it unless --no-build-map or
+   * IMPACT_NO_AUTO_MAP=1.
+   */
+  autoMap?: boolean;
+  /** Parallel test listings for the automatic map build (default: CPUs - 2, 1..12, as build-map). */
+  mapParallel?: number;
+  /**
+   * Progress lines (the CLI writes them to stderr). `live` marks lines of the
+   * automatic map build, which `impact serve` relays as they happen instead
+   * of with the report.
+   */
+  onProgress?: (line: string, live?: boolean) => void;
 }
 
 /** Failure messages are cut here: agents pay per token. */
@@ -146,6 +176,8 @@ export function orderedReport(r: RunReport): RunReport {
   out.fallbackProjects = r.fallbackProjects;
   out.changedFiles = r.changedFiles;
   if (r.fastPath !== undefined) out.fastPath = r.fastPath;
+  if (r.autoMap !== undefined)
+    out.autoMap = { action: r.autoMap.action, classes: r.autoMap.classes, durationMs: r.autoMap.durationMs };
   return out as unknown as RunReport;
 }
 
@@ -395,7 +427,9 @@ export async function executeRun(runner: Runner, opts: ExecuteRunOptions = {}, p
  */
 export type RunPlan =
   | { kind: "decided"; report: RunReport }
-  | { kind: "needs-shadow"; affected: AffectedSet; base: Partial<RunReport> };
+  | { kind: "needs-shadow"; affected: AffectedSet; base: Partial<RunReport> }
+  /** No map yet and opts.autoMap: build it under the shadow lock, then select from `changed`. */
+  | { kind: "needs-map"; changed: string[]; base: Partial<RunReport> };
 
 /**
  * Plan a run without touching the shadow (no lock, no build). Passing the
@@ -431,11 +465,27 @@ export async function planRun(runner: Runner, opts: ExecuteRunOptions = {}): Pro
   }
 
   if (runner.map.classCount === 0) {
-    return decided(
-      notVerified("no-map", "no impact map yet: run `impact build-map` first", {
-        changedFiles: changed.map((f) => f.split(path.sep).join("/")),
-      })
-    );
+    const changedFiles = changed.map((f) => f.split(path.sep).join("/"));
+    if (!opts.autoMap) {
+      return decided(
+        notVerified(
+          "no-map",
+          "no impact map yet and the automatic map build is off (--no-build-map, IMPACT_NO_AUTO_MAP=1): " +
+            "run `impact build-map` first",
+          { changedFiles }
+        )
+      );
+    }
+    // Nothing to map, nothing to build it for: say so instead of building
+    // the solution on every run.
+    if (testProjects(runner.projectGraph()).length === 0) {
+      return decided(
+        notVerified("no-map", "no impact map yet, and no test projects were found to build one from", { changedFiles })
+      );
+    }
+    const pre = await preconditions(repoRoot, { changedFiles });
+    if (pre) return decided(pre);
+    return { kind: "needs-map", changed, base: { changedFiles } };
   }
   const affected = runner.computeAffected(changed);
   const base: Partial<RunReport> = {
@@ -448,24 +498,119 @@ export async function planRun(runner: Runner, opts: ExecuteRunOptions = {}): Pro
   }
 
   // --- preconditions for actually running ---
+  const pre = await preconditions(repoRoot, base);
+  if (pre) return decided(pre);
+  return { kind: "needs-shadow", affected, base };
+}
+
+/** What must hold before anything is built: a dotnet to build with, a HEAD to build. */
+async function preconditions(repoRoot: string, base: Partial<RunReport>): Promise<RunReport | undefined> {
   if (!locateDotnet()) {
-    return decided(
-      notVerified(
-        "dotnet-missing",
-        "the dotnet executable was not found (PATH, DOTNET_ROOT, ~/.dotnet, system locations); " +
-          "install the .NET SDK or set IMPACT_DOTNET to its path",
-        base
-      )
+    return notVerified(
+      "dotnet-missing",
+      "the dotnet executable was not found (PATH, DOTNET_ROOT, ~/.dotnet, system locations); " +
+        "install the .NET SDK or set IMPACT_DOTNET to its path",
+      base
     );
   }
   const head = await git(repoRoot, ["rev-parse", "--verify", "--quiet", "HEAD"]);
   if (head.code !== 0) {
-    return decided(
-      notVerified("no-commits", "the repository has no commits yet; impact runs tests against HEAD + your changes", base)
-    );
+    return notVerified("no-commits", "the repository has no commits yet; impact runs tests against HEAD + your changes", base);
+  }
+  return undefined;
+}
+
+/**
+ * How long an aborted automatic map build may take to stop before the lock
+ * is released anyway. The CLI kills its process tree on abort, so its builds
+ * end at once; in a daemon the build step in flight runs to completion (no
+ * further step starts) and the shadow lock stays held until it has.
+ */
+const MAP_ABORT_SETTLE_MS = 10 * 60 * 1000;
+
+/** Runner log lines about seeding a new cache (siblings.ts), shown during the map build. */
+const SEED_LOG_RE = /^(seeded from |seed: |cache: removed )/;
+
+type AutoMapOutcome = { kind: "ready"; autoMap?: AutoMapInfo } | { kind: "report"; report: RunReport };
+
+/**
+ * The automatic map build of `impact run` in a checkout without a map,
+ * under the shadow lock: prepare the shadow (which seeds a brand-new cache
+ * from a sibling checkout, siblings.ts), and unless the seed left a map with
+ * nothing to recompute, discover and build the map exactly as
+ * `impact build-map` does. Abortable between steps; what finished (builds,
+ * test listings) is kept, so a run cut off by --timeout leaves the next one
+ * less to do.
+ */
+async function autoBuildMap(runner: Runner, opts: ExecuteRunOptions, base: Partial<RunReport>): Promise<AutoMapOutcome> {
+  const signal = opts.signal;
+  const progress = opts.onProgress ?? (() => undefined);
+  const usable = () => runner.map.classCount > 0 && runner.map.seededClasses().length === 0;
+  // Another process may have built it while this one waited for the lock
+  // (its map build also seeds learned bindings).
+  runner.map.reload();
+  if (usable()) {
+    runner.bindings.reload();
+    return { kind: "ready" };
   }
 
-  return { kind: "needs-shadow", affected, base };
+  const t0 = Date.now();
+  const secs = () => `${((Date.now() - t0) / 1000).toFixed(0)}s`;
+  const say = (m: string) => progress(`impact map [${secs()}]: ${m}`, true);
+  const graph = runner.projectGraph();
+  progress(
+    "impact: no impact map for this checkout yet; building it once before running tests " +
+      `(${graph.projects.size} projects, ${testProjects(graph).length} test projects). ` +
+      "This takes about as long as a solution build plus test discovery (minutes on a large repository); " +
+      "later runs reuse the map. Opt out with --no-build-map.",
+    true
+  );
+  const prevLog = runner.logSink;
+  runner.logSink = (m) => {
+    if (SEED_LOG_RE.test(m)) say(m);
+    prevLog(m);
+  };
+  const cancelled = () => signal?.aborted === true;
+  const parallel = opts.mapParallel ?? Math.max(1, Math.min(12, os.cpus().length - 2));
+  const work = (async (): Promise<{ action: "built" | "seeded"; failed: string[] } | null> => {
+    const seeding = runner.seedFromSiblings && !seedDisabledByEnv();
+    say(`preparing the shadow worktree${seeding ? " (seeded from another checkout of this repository when there is one)" : ""}`);
+    await runner.prepare();
+    if (usable()) return { action: "seeded", failed: [] };
+    if (cancelled()) return null;
+    const discovered = await runner.discoverAll({ parallel, onPhase: say, shouldCancel: cancelled });
+    if (cancelled()) return null;
+    const res = await runner.buildMap({ discovered, onPhase: say, shouldCancel: cancelled });
+    if (cancelled()) return null;
+    return { action: "built", failed: res.failed };
+  })();
+  try {
+    const out = await untilAborted(work, signal);
+    if (!out) {
+      // Let the step in flight stop (or finish) before the lock goes.
+      await settleWithin(work, MAP_ABORT_SETTLE_MS);
+      const code = abortCode(signal);
+      say(`stopped after ${secs()}`);
+      return {
+        kind: "report",
+        report: notVerified(
+          code,
+          `${abortDetail(code)}: the one-time impact map build for this checkout was still running after ${secs()}. ` +
+            "Builds and test listings that finished are kept, so the next `impact run` continues from there; " +
+            "give it a larger --timeout, or run `impact build-map` once.",
+          base
+        ),
+      };
+    }
+    if (out.failed.length > 0) {
+      say(`incomplete (${out.failed.join("; ")}); the run builds the affected projects and reports their errors`);
+    }
+    const autoMap: AutoMapInfo = { action: out.action, classes: runner.map.classCount, durationMs: Date.now() - t0 };
+    say(`${out.action}: ${autoMap.classes} test classes in ${secs()}; running the affected tests`);
+    return { kind: "ready", autoMap };
+  } finally {
+    runner.logSink = prevLog;
+  }
 }
 
 async function executeRunInner(runner: Runner, opts: ExecuteRunOptions, given?: RunPlan): Promise<RunReport> {
@@ -475,19 +620,46 @@ async function executeRunInner(runner: Runner, opts: ExecuteRunOptions, given?: 
   const plan = given ?? (await planRun(runner, opts));
   if (plan.kind === "decided") return plan.report;
   if (signal?.aborted) return notVerified(abortCode(signal), abortDetail(abortCode(signal)), plan.base);
-  const { affected, base } = plan;
 
   // --- shadow lock ---
   let release: (() => void) | null = () => undefined;
   if (opts.lock !== false) {
     release = await waitForShadowLock(repoRoot, { signal, waitMs: opts.waitLockMs ?? 10_000 });
     if (!release) {
-      if (signal?.aborted) return notVerified(abortCode(signal), abortDetail(abortCode(signal)), base);
-      return notVerified("lock-busy", "another impact process holds the shadow worktree", base);
+      if (signal?.aborted) return notVerified(abortCode(signal), abortDetail(abortCode(signal)), plan.base);
+      return notVerified(
+        "lock-busy",
+        plan.kind === "needs-map"
+          ? "another impact process holds the shadow worktree (in a new checkout: most likely building the impact map); " +
+              "retry, or wait for it with --wait-lock <s>"
+          : "another impact process holds the shadow worktree",
+        plan.base
+      );
     }
   }
   try {
     await recoverShadow(repoRoot);
+    let affected: AffectedSet;
+    let base: Partial<RunReport>;
+    let autoMap: AutoMapInfo | undefined;
+    if (plan.kind === "needs-map") {
+      const built = await autoBuildMap(runner, opts, plan.base);
+      if (built.kind === "report") return built.report;
+      autoMap = built.autoMap;
+      affected = runner.computeAffected(plan.changed);
+      base = {
+        ranClasses: affected.classes,
+        fallbackProjects: affected.fallbackProjects.map((p) => p.name),
+        changedFiles: affected.changedFiles,
+        autoMap,
+      };
+      if (signal?.aborted) return notVerified(abortCode(signal), abortDetail(abortCode(signal)), base);
+      if (affected.classes.length === 0 && affected.fallbackProjects.length === 0) {
+        return { ...emptyReport(), ...base, status: "nothing-affected", detail: "no tests affected by this change" };
+      }
+    } else {
+      ({ affected, base } = plan);
+    }
     progress(
       `running ${affected.classes.length} mapped test classes` +
         (affected.fallbackProjects.length
@@ -524,10 +696,11 @@ async function executeRunInner(runner: Runner, opts: ExecuteRunOptions, given?: 
       runner.diagnosticsSink = prevDiag;
       runner.logSink = prevLog;
     }
-    return reportFrom(runner, result, affected.changedFiles, collectBuildErrors(diagnostics, repoRoot), shadow.dir, {
+    const report = reportFrom(runner, result, affected.changedFiles, collectBuildErrors(diagnostics, repoRoot), shadow.dir, {
       aborted: signal?.aborted === true ? abortCode(signal) : undefined,
       fastPath: fastPathOf(timing),
     });
+    return autoMap ? { ...report, autoMap } : report;
   } finally {
     release();
   }

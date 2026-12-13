@@ -91,10 +91,15 @@ export interface QueuedMsg {
 export interface StartedMsg {
   type: "started";
 }
-/** One executeRun onProgress line; the client replays them in order once the report arrives. */
+/**
+ * One executeRun onProgress line; the client replays them in order once the
+ * report arrives. `live` lines (the automatic map build's) are relayed as
+ * they come instead: they announce a wait of minutes.
+ */
 export interface ProgressMsg {
   type: "progress";
   line: string;
+  live?: boolean;
 }
 export interface HeartbeatMsg {
   type: "heartbeat";
