@@ -1,5 +1,35 @@
 # Changelog
 
+## Unreleased
+
+- CLI: `impact run` has an exit code for "not verified". 0 = verified pass or
+  nothing affected, 1 = tests or build failed, 2 = usage, 3 = tests did not
+  run (no map, shadow busy, timeout, no dotnet, no commits, a `--base` that
+  can't be diffed, internal error), under the new `--strict` flag.
+  **Changed:** `--ci` is now an alias of `--strict`, so a missing map or a
+  busy shadow exits 3 instead of 1. Under `--strict` internal errors exit 3
+  instead of 1. Without it nothing changes for hooks: a not-verified run
+  warns and exits 0.
+- CLI: `impact run --format json` prints one JSON report (status, counts,
+  failing tests with file:line, build errors, the selection). The default
+  text output now lists failing tests with file:line and is a single line on
+  success. Progress goes to stderr.
+- CLI: `--timeout <s>` aborts a run, kills its build/test processes and
+  reports not verified. `--wait-lock <s>` sets how long to wait for another
+  impact process. SIGINT/SIGTERM kill the child processes and release the
+  shadow lock.
+- CLI: `impact doctor` shows why a run was not verified: map, base
+  detection, lock holder, dotnet and session support. `IMPACT_DOTNET` sets
+  the dotnet path.
+- CLI fixes: in a shallow clone without the merge base, `--base` no longer
+  quietly selects only uncommitted files (and passes). The run now reports
+  not verified. `build-map` in a repository without commits says so. File
+  arguments outside the repository are ignored. A git checkout killed
+  mid-run no longer breaks the next run.
+- The README's claim that the CLI default uses only the dirty tree was wrong:
+  it uses the branch's committed changes since the auto-detected base plus
+  the dirty tree. The CLI reference moved to `docs/cli.md`.
+
 ## 0.5.0
 
 - Faster startup when reopening a repo. Test projects whose sources changed

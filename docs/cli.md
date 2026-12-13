@@ -1,0 +1,338 @@
+# Impact CLI reference
+
+The CLI runs the same engine as the VS Code extension for consumers outside the
+editor: git hooks (pre-commit, pre-push), AI coding agents, and CI. It selects
+the test classes a change affects from the impact map and runs them in the
+shadow worktree (`~/.impact/<repo>-<hash>/shadow`, a detached git worktree of
+`HEAD` with your uncommitted files copied over).
+
+The CLI does not use warm test sessions or hot patching. Every run builds what
+changed and runs `dotnet test` on the affected projects.
+
+```
+impact build-map [--refresh] [--parallel <n>] [--if-missing]
+impact affected  [file ...] [--base <ref>] [--staged] [--format lines|json]
+impact run       [file ...] [--base <ref>] [--staged] [--strict|--ci]
+                 [--format text|json] [--timeout <s>] [--wait-lock <s>]
+impact status
+impact doctor    [--format text|json]
+impact cache     <status|prune|clear> [--dry-run] [--stale-days <n>] [--max-size-gb <n>]
+```
+
+Unknown flags, and flags a command doesn't take, are usage errors (exit 2).
+They are never ignored. `--` ends flag parsing, so every token after it is a
+path.
+
+## Selection modes
+
+`affected` and `run` choose the changed files in one of three ways:
+
+| Invocation | Changed files |
+|---|---|
+| `impact run a.cs b.cs` | exactly those files |
+| `impact run --staged` | the index only (`git diff --cached`) |
+| `impact run --base <ref>` | `<ref>...HEAD` (what this branch committed since the merge base) plus the dirty tree |
+| `impact run` | `<auto base>...HEAD` plus the dirty tree |
+
+The dirty tree is `git status --porcelain --untracked-files=all`, so it
+includes untracked files. Both sides of a rename are selected. Deleted files
+still select the tests that covered them.
+
+**File arguments** are what lint-staged and pre-commit.com pass to a hook, and
+what an agent passes for the files it edited. Relative paths resolve against
+the current directory, so `impact run Foo.cs` works from a subdirectory.
+Absolute paths are accepted. A path reached through a symlink is mapped back
+into the repository. Paths outside the repository can't affect its tests, so
+they are skipped with a note on stderr. File arguments cannot be combined with
+`--base` or `--staged`.
+
+**Auto-detected base**, in order: the branch's `@{upstream}`, then
+`origin/HEAD`, then `origin/main`, then `origin/master`. If none resolves
+(no remote, or a detached HEAD without an upstream), only the dirty tree is
+used. A branch that is not ahead of its base contributes nothing from commits.
+
+**`--base <ref>`** must resolve to a commit. A typo exits 2, so a mistyped ref
+in a pre-push hook can't end up selecting nothing. If the ref resolves but
+`<ref>...HEAD` cannot be computed (typically a shallow clone that lacks the
+merge base), `run` reports **not verified** (`base-diff-failed`) and doesn't
+fall back to the dirty tree. `affected` prints a warning on stderr and lists
+the uncommitted part only.
+
+Build outputs (`bin/`, `obj/`) never drive selection. Unmapped source and
+project files make the test projects that reference them run in full
+(`fallbackProjects`).
+
+## `impact run`
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | verified: the affected tests passed, or nothing is affected |
+| 1 | the code is broken: an affected test failed, or the build failed |
+| 2 | usage error (unknown flag, bad value, unknown `--base`, file args with `--base`/`--staged`) |
+| 3 | **not verified**, only with `--strict` (see below) |
+| 130 / 143 | interrupted by SIGINT / SIGTERM |
+
+A run is **not verified** when tests that should have run did not run:
+
+| `reason` | When |
+|---|---|
+| `no-map` | there is no impact map yet; run `impact build-map` first |
+| `lock-busy` | another impact process held the shadow worktree past `--wait-lock` |
+| `timeout` | `--timeout` ran out |
+| `interrupted` | SIGINT/SIGTERM (exit 130/143 regardless of `--strict`) |
+| `dotnet-missing` | no `dotnet` executable was found |
+| `no-commits` | the repository has no commits yet |
+| `base-diff-failed` | the base resolves but `base...HEAD` can't be diffed |
+| `not-a-git-repo` | not inside a git repository |
+| `internal-error` | anything unexpected; `detail` has the message |
+
+**Without `--strict`**, a not-verified run prints a warning on stderr and exits
+0, so infrastructure never blocks a commit. The exceptions are `internal-error`
+and `not-a-git-repo`, which exit 1 as they always have.
+
+**With `--strict`** (alias `--ci`), every not-verified run exits 3. Use it
+wherever a skipped run must not read as a pass: agents, CI, and pre-push hooks
+that are meant to gate. Exit 1 then always means the code is broken, and exit 3
+means "find out why nothing ran" (`impact doctor`).
+
+Changed in this release: `--ci` used to exit 1 for a missing map or a busy
+lock, so those looked the same as a test failure. They now exit 3. Under
+`--strict`, internal errors also exit 3 instead of 1.
+
+"Nothing affected" counts as verified. A clean tree, or a change no test
+depends on, exits 0 even under `--strict`, and needs neither the map nor the
+lock.
+
+### Output
+
+**Text (default).** Progress goes to stderr. On success stdout gets a single
+line:
+
+```
+12/12 passed (3 classes, 4.2s)
+```
+
+On failure it lists each failing test with its location and the first lines
+of its message:
+
+```
+FAIL Calc.Tests.CalcTests.Adds  tests/Calc.Tests/CalcTests.cs:10
+  Assert.Equal() Failure: Values differ
+  Expected: 5
+  Actual:   -1
+0/1 passed — FAILED (3.9s)
+```
+
+A build failure prints `BUILD FAILED` followed by `file:line:col: error CODE:
+message` lines. A not-verified run writes nothing to stdout and a single
+`impact: NOT VERIFIED (<reason>): ...` line to stderr.
+
+**JSON (`--format json`).** stdout carries exactly one JSON object on a single
+line. This holds for every outcome, including usage errors (`reason:
+"usage"`, exit 2) and interrupts. Progress and warnings go to stderr.
+
+```json
+{
+  "schema": 1,
+  "status": "failed",
+  "summary": { "passed": 0, "failed": 1, "skipped": 0, "durationMs": 3912 },
+  "failures": [
+    {
+      "test": "Calc.Tests.CalcTests.Adds",
+      "class": "Calc.Tests.CalcTests",
+      "message": "Assert.Equal() Failure: Values differ\nExpected: 5\nActual:   -1",
+      "file": "tests/Calc.Tests/CalcTests.cs",
+      "line": 10
+    }
+  ],
+  "buildErrors": [],
+  "ranClasses": ["Calc.Tests.CalcTests"],
+  "fallbackProjects": [],
+  "changedFiles": ["src/Calc/Calc.cs"],
+  "fastPath": "off"
+}
+```
+
+| Field | |
+|---|---|
+| `schema` | `1`. Fields may be added within a schema version. Anything incompatible bumps it. |
+| `status` | `passed`, `failed`, `build-failed`, `nothing-affected` or `not-verified` |
+| `reason` | only when `not-verified`: one of the codes in the table above |
+| `detail` | optional human sentence (why it is not verified, what "nothing affected" meant, or the tail of a test run that failed without a failing test) |
+| `summary` | `passed`, `failed`, `skipped` test counts and `durationMs` of the whole command |
+| `failures` | `test` (as the framework names it, theory arguments included), `class`, `message`, plus `file`/`line` when known |
+| `buildErrors` | `file`, `line`, `column` (1-based; 0 for project-level errors with no span), `code`, `message` |
+| `ranClasses` | mapped test classes selected |
+| `fallbackProjects` | test projects run in full because changed files aren't mapped |
+| `changedFiles` | the change set, repo-relative |
+| `fastPath` | `hit`, `miss` or `off` (whether the run was hot-patched). The CLI always reports `off`, and a host with warm sessions reports the others. It is absent when nothing was built. |
+
+The keys always appear in the order shown, with absent optional fields left
+out. Paths are repo-relative with forward slashes. A build error in a file
+outside the repository keeps its absolute path. Messages are trimmed to 500
+characters, and `failures` and `buildErrors` list at most 100 entries each.
+`summary` still counts all of them.
+
+`build-failed` takes precedence over `failed`. If the build is broken, some
+tests did not run at all. Tests in projects whose build failed are reported
+as skipped and never run against stale binaries.
+
+Failure locations come from the first stack frame inside the repository. If
+no frame resolves there, the location is the test method's declaration.
+
+### Time budget and the lock
+
+`--timeout <seconds>` bounds the whole command. When it expires the run is
+aborted: the build or test process tree is killed (descendants first, so
+testhosts and MSBuild nodes don't survive as orphans), the shadow lock is
+released, and the run reports `not-verified`/`timeout`. A git checkout in the
+shadow is allowed to finish, so the shadow is never left half-written. A run
+that ignores the abort still ends at most 45 s later. Set the timeout a little
+below your hook runner's own limit, so the report gets out before the hook is
+killed.
+
+`--wait-lock <seconds>` (default 10, `0` = don't wait) is how long to wait
+when another impact process (another `run`, `build-map`, or the editor
+extension's shadow phases) holds the shadow worktree. When the wait expires,
+the result is `not-verified`/`lock-busy`. Several agents in one repository
+should pass a `--wait-lock` close to their `--timeout`, so their runs queue up
+instead of skipping. The lock can't block forever, because it is reclaimed at
+once if its holder's pid is dead, or,
+for a pid that can't be probed, after 15 minutes.
+
+SIGINT and SIGTERM behave like a timeout (`reason: "interrupted"`) and exit
+130/143. A second signal exits immediately. The next run cleans up anything a
+killed git left in the shadow (a stale `index.lock`, a worktree whose HEAD no
+longer resolves).
+
+## `impact affected`
+
+Selection only: no lock, no shadow, no build. It prints one test class per
+line and `project:<name>` for projects that would run in full. With
+`--format json` it prints:
+
+```json
+{ "mapReady": true, "classes": ["Ns.FooTests"], "projects": ["Other.Tests"], "changedFiles": ["src/Foo.cs"] }
+```
+
+`mapReady: false` (with empty lists) means there is no map yet. That is
+different from "nothing affected", which is `mapReady: true` with empty
+`classes` and `projects`. `affected` always exits 0 unless the arguments are
+invalid (2) or it runs outside a git repository (1).
+
+## `impact build-map`
+
+Builds the solution in the shadow and computes the impact map. `--refresh`
+redoes it from scratch, `--parallel <n>` bounds discovery concurrency, and
+`--if-missing` skips when a map already exists (the cached-CI warmer). It
+exits 1 if the lock is held (nothing was built, and the caller must know) or
+the repository has no commits.
+
+## `impact doctor`
+
+Read-only diagnostics for a not-verified result. It takes no lock and builds
+nothing.
+
+```
+repo:        /home/me/src/app
+HEAD:        3f2a9c1d0b7e on feature/x
+cache:       /home/me/.impact/app-1a2b3c4d5e6f
+map:         412 test classes, 2 h old
+projects:    9 (3 test projects)
+base:        origin/main (auto-detected)
+lock:        held by pid 81234 for 40s
+shadow:      /home/me/.impact/app-1a2b3c4d5e6f/shadow
+dotnet:      dotnet (SDK 10.0.403)
+sessions:    supported by the SDK's vstest (editor only; CLI runs use dotnet test)
+```
+
+`--format json` gives the same information as one object: `schema`,
+`repoRoot`, `repoError`, `head {commit, branch, detached, shallow}`,
+`cacheDir`, `map {present, classes, updatedAt, ageSeconds}`,
+`projects {total, test}`, `base {ref, source, mergeBase}`,
+`lock {held, pid, ageSeconds, stale}`, `shadow {present, path}`,
+`dotnet {path, version, error?}` and
+`sessions {vstestConsole, supportsSessions, usedByCli}`. It exits 0 even
+outside a git repository.
+
+## Environment
+
+| Variable | |
+|---|---|
+| `IMPACT_DOTNET` | path to the `dotnet` executable (the CLI's counterpart of `dotnetImpact.dotnetPath`). Without it the CLI searches PATH, `DOTNET_ROOT`, `~/.dotnet` and the system install locations. |
+| `IMPACT_CACHE_DIR` | cache root instead of `~/.impact` |
+
+## Recipes
+
+**AI coding agent** (put this in `CLAUDE.md` or your agent's equivalent):
+
+```
+After editing C# files, run: impact run --strict --format json --timeout 240 --wait-lock 200 <edited files>
+After committing, run:       impact run --strict --format json --timeout 240 --wait-lock 200
+Exit 0: verified. Exit 1: fix the failures/buildErrors in the report.
+Exit 3: tests did not run — read "reason"; `impact doctor` explains it.
+```
+
+**pre-commit via lint-staged** (staged file names arrive as arguments):
+
+```jsonc
+{ "*.cs": "impact run" }
+```
+
+**pre-commit.com:**
+
+```yaml
+- repo: local
+  hooks:
+    - id: impact
+      name: impact
+      entry: impact run
+      language: system
+      files: \.cs$
+```
+
+**Plain pre-commit hook:** `impact run --staged`
+
+**pre-push hook** that gates on a verified result:
+
+```sh
+#!/bin/sh
+impact run --strict --timeout 600
+```
+
+**Agent hook with a hard limit**, such as a harness that kills hooks after
+300 s:
+
+```sh
+impact run --strict --format json --timeout 280 --wait-lock 120
+```
+
+**CI:** see [ci.md](ci.md) (`build-map --if-missing`, then
+`run --base <PR base sha> --ci`).
+
+## Design notes
+
+- **Staged selection, working-tree execution.** The shadow is `HEAD` plus a
+  copy of the working tree, not of the index. With partial staging,
+  `impact run --staged` picks tests from staged files but runs them against
+  unstaged code, so a hook can pass a commit whose staged content never ran.
+  This is the problem pre-commit.com solves by stashing unstaged changes.
+  Agents stage everything, so the index equals the worktree in the primary use
+  case. An index-snapshot overlay (`git checkout-index`) remains the fix if it
+  matters. It is still open.
+- **Superset by default.** With no arguments, `run` takes the branch's
+  committed diff plus the dirty tree. A superset is always correct (the map
+  collapses files to classes and duplicates are dropped), but on a long-lived
+  branch it is larger than one commit's minimum. Hooks that care about speed
+  use `--staged` or file arguments. A "last verified commit" watermark is the
+  candidate optimization if it bites.
+- **The editor's selection is separate.** `Runner.changedFiles()` (the
+  extension's *Run affected tests now*) is untouched. CLI selection lives in
+  `core/changeset.ts`. The shadow lock is shared: the extension takes it for
+  its shadow-mutating phases, so CLI runs and the editor's background work
+  never touch the shadow at the same time.
+- **Embedding.** `core/cliRun.ts` exports `executeRun(runner, opts)`, which
+  returns the report above without touching the console or the process, so a
+  long-lived host can run it on a warm `Runner`.
