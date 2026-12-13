@@ -11,6 +11,11 @@
 //   -> {"id":2,"cmd":"release","dll":"..."}   stop the session for a dll (before rebuild)
 //   <- {"id":2,"type":"done","ok":true}
 //   -> {"id":3,"cmd":"shutdown"}
+//   -> {"id":4,"cmd":"warm","dll":"..."}      start the pre-warmed testhost for a dll, run nothing
+//   <- {"id":4,"type":"done","ok":true,"warm":true,"started":true}
+//      "started" = this command created the session (false: it was already
+//      warm). With "probe":true nothing is started; "warm" only reports
+//      whether a current session exists for the dll.
 //
 // Sessions are keyed by dll path; a run against a dll whose mtime changed
 // since its session started gets a fresh session automatically (never runs
@@ -155,6 +160,28 @@ while ((line = Console.ReadLine()) != null)
             var dll = root.GetProperty("dll").GetString()!;
             if (sessions.TryGetValue(dll, out var s)) TryStop(dll, s.Info);
             Emit(new { id, type = "done", ok = true });
+            continue;
+        }
+
+        if (cmd == "warm")
+        {
+            var dll = root.GetProperty("dll").GetString()!;
+            var probe = root.TryGetProperty("probe", out var pr) && pr.ValueKind == JsonValueKind.True;
+            if (!File.Exists(dll))
+            {
+                Emit(new { id, type = "done", ok = false, warm = false, started = false, error = $"not found: {dll}" });
+                continue;
+            }
+            // "Current" means the same rule a run applies: a session whose
+            // output directory changed since it started is stale, not warm.
+            var had = sessions.TryGetValue(dll, out var cur) && cur.DllTime == FreshnessToken(dll);
+            if (probe)
+            {
+                Emit(new { id, type = "done", ok = true, warm = had, started = false });
+                continue;
+            }
+            var warmed = EnsureSession(dll) != null;
+            Emit(new { id, type = "done", ok = warmed, warm = warmed, started = warmed && !had });
             continue;
         }
 

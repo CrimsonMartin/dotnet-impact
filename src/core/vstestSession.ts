@@ -53,7 +53,11 @@ export class SessionRunner {
   private starting: Promise<boolean> | null = null;
   private readonly pending = new Map<
     number,
-    { tests: HelperTest[]; logs: string[]; resolve: (r: { ok: boolean; error?: string }) => void }
+    {
+      tests: HelperTest[];
+      logs: string[];
+      resolve: (r: { ok: boolean; error?: string; warm?: boolean; started?: boolean }) => void;
+    }
   >();
   /** Serializes runs: the helper handles one command at a time. */
   private chain: Promise<unknown> = Promise.resolve();
@@ -151,8 +155,10 @@ export class SessionRunner {
       }
       const helperArgs = [dll, vstest];
       if (this.runsettingsFile) helperArgs.push(this.runsettingsFile);
-      this.proc = spawn(dotnet, helperArgs, { cwd: this.repoRoot, env, stdio: ["pipe", "pipe", "pipe"] });
+      const proc = spawn(dotnet, helperArgs, { cwd: this.repoRoot, env, stdio: ["pipe", "pipe", "pipe"] });
+      this.proc = proc;
       this.proc.on("error", (e) => {
+        if (this.proc !== proc) return; // a disposed predecessor
         this.log(`helper spawn error: ${String(e)}`);
         this.ready = false;
         this.proc = undefined;
@@ -165,6 +171,9 @@ export class SessionRunner {
         this.stderrTail = [...this.stderrTail, d.toString()].slice(-20);
       });
       this.proc.on("exit", () => {
+        // A helper disposed earlier (superseded run, idle release) can exit
+        // after its successor started: that exit must not orphan the new one.
+        if (this.proc !== proc) return;
         this.ready = false;
         this.proc = undefined;
         // Reject anything in flight; callers fall back.
@@ -213,6 +222,8 @@ export class SessionRunner {
         ok?: boolean;
         error?: string;
         message?: string;
+        warm?: boolean;
+        started?: boolean;
       };
       try {
         msg = JSON.parse(line);
@@ -229,7 +240,7 @@ export class SessionRunner {
       if (msg.type === "log" && msg.message) p.logs.push(msg.message);
       if (msg.type === "done") {
         this.pending.delete(msg.id!);
-        p.resolve({ ok: msg.ok === true, error: msg.error });
+        p.resolve({ ok: msg.ok === true, error: msg.error, warm: msg.warm, started: msg.started });
       }
     }
   }
@@ -302,6 +313,39 @@ export class SessionRunner {
     return task;
   }
 
+  /** The helper process is up (nothing is spawned by asking). */
+  get running(): boolean {
+    return !!this.proc && this.ready;
+  }
+
+  /**
+   * Start the pre-warmed testhost for `dll` without running anything, so the
+   * host exists (and has registered with the hot-patch hook) before a delta
+   * is pushed. `probe` starts nothing — not even the helper — and only
+   * reports whether a current session exists. Null = helper unavailable.
+   * `started` tells the caller which hosts are ITS to release again if the
+   * state they were warmed for turns out not to hold.
+   */
+  async warm(dll: string, opts: { probe?: boolean } = {}): Promise<{ warm: boolean; started: boolean } | null> {
+    if (opts.probe) {
+      if (!this.running) return { warm: false, started: false };
+    } else if (!(await this.ensureStarted())) return null;
+    const task = this.chain.then(async (): Promise<{ warm: boolean; started: boolean } | null> => {
+      if (!this.proc) return opts.probe ? { warm: false, started: false } : null;
+      const id = this.nextId++;
+      const done = new Promise<{ ok: boolean; warm?: boolean; started?: boolean }>((resolve) => {
+        this.pending.set(id, { tests: [], logs: [], resolve });
+      });
+      this.send({ id, cmd: "warm", dll, ...(opts.probe ? { probe: true } : {}) });
+      const res = await done;
+      // The Windows release-before-build sweep must cover warmed hosts too.
+      if (res.warm) this.sessionDlls.add(dll);
+      return { warm: res.ok && res.warm === true, started: res.started === true };
+    });
+    this.chain = task.catch(() => undefined);
+    return task;
+  }
+
   /** Every dll a session was ever started for; the release-all sweep target. */
   private readonly sessionDlls = new Set<string>();
 
@@ -351,6 +395,11 @@ export class SessionRunner {
     } catch {
       /* ignore */
     }
+    // Commands in flight die with the process: answer them now (the exit
+    // handler no longer speaks for a disposed helper).
+    for (const [, p] of this.pending) p.resolve({ ok: false, error: "helper disposed" });
+    this.pending.clear();
+    this.sessionDlls.clear(); // its hosts are gone with it
     this.ready = false;
     this.proc = undefined;
     this.starting = null;
