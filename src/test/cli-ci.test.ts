@@ -154,8 +154,9 @@ test("run: cold map soft-skips by default (#7 hook safety) but FAILS under --ci 
     assert.equal(hook.code, 0, "hook safety: infrastructure never blocks a commit");
     assert.match(hook.stderr, /skipping/);
 
+    // Exit 3 (not verified), distinct from 1 (tests failed): docs/cli.md.
     const ci = await cli(root, "run", "--ci", "src/Lib/A.cs");
-    assert.equal(ci.code, 1, "a CI job must not green-light untested code on a cold map");
+    assert.equal(ci.code, 3, "a CI job must not green-light untested code on a cold map");
     assert.match(ci.stderr, /failing \(--ci\)/);
   } finally {
     cleanup(root);
@@ -172,8 +173,8 @@ test("run --ci: a held shadow lock fails instead of skipping", async () => {
     fs.writeFileSync(path.join(cacheDirFor(root), "shadow.lock"), String(holder.pid));
     try {
       const ci = await cli(root, "run", "--ci", "src/Lib/A.cs");
-      assert.equal(ci.code, 1);
-      assert.match(ci.stderr, /shadow worktree — failing \(--ci\)/);
+      assert.equal(ci.code, 3);
+      assert.match(ci.stderr, /shadow worktree; failing \(--ci\)/);
 
       const hook = await cli(root, "run", "src/Lib/A.cs");
       assert.equal(hook.code, 0, "default lock contention still soft-skips for hooks");

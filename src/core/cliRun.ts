@@ -198,6 +198,47 @@ function relOrAbs(repoRoot: string, file: string): string {
   return rel.startsWith("../") || path.isAbsolute(rel) ? file.split(path.sep).join("/") : rel;
 }
 
+function insideRel(repoRoot: string, abs: string): string | undefined {
+  const rel = toRepoRelative(repoRoot, abs);
+  return rel === "" || rel === ".." || rel.startsWith("../") || path.isAbsolute(rel) ? undefined : rel;
+}
+
+/**
+ * File arguments → repo-relative paths. Relative paths resolve against `cwd`
+ * (hooks run from the repo root, people from subdirectories); absolute ones
+ * pass through. A path reached through a symlink (macOS /tmp, a symlinked
+ * checkout) is retried on its real path, or its parent's for a deleted file.
+ * Paths outside the repository can't affect its tests and come back in
+ * `outside`.
+ */
+export function resolveFileArgs(
+  repoRoot: string,
+  cwd: string,
+  files: string[]
+): { inside: string[]; outside: string[] } {
+  const inside: string[] = [];
+  const outside: string[] = [];
+  const real = (p: string): string | undefined => {
+    try {
+      return fs.realpathSync(p);
+    } catch {
+      return undefined;
+    }
+  };
+  const realRoot = real(repoRoot) ?? repoRoot;
+  for (const f of files) {
+    const abs = path.resolve(cwd, f);
+    let rel = insideRel(repoRoot, abs);
+    if (rel === undefined) {
+      const r = real(abs) ?? (real(path.dirname(abs)) ? path.join(real(path.dirname(abs))!, path.basename(abs)) : undefined);
+      if (r) rel = insideRel(realRoot, r);
+    }
+    if (rel === undefined) outside.push(f);
+    else inside.push(rel);
+  }
+  return { inside, outside };
+}
+
 /**
  * Wait for `p`, but stop waiting when `signal` aborts. Returns undefined on
  * abort; `p` keeps running (callers that must not leave it half-done give it
@@ -355,15 +396,8 @@ async function executeRunInner(runner: Runner, opts: ExecuteRunOptions): Promise
   // --- selection (no lock, no shadow) ---
   let changed: string[];
   if (opts.files && opts.files.length > 0) {
-    const cwd = opts.cwd ?? repoRoot;
-    const outside: string[] = [];
-    changed = [];
-    for (const f of opts.files) {
-      const abs = path.resolve(cwd, f);
-      const rel = toRepoRelative(repoRoot, abs);
-      if (rel === "" || rel.startsWith("../") || path.isAbsolute(rel)) outside.push(f);
-      else changed.push(rel);
-    }
+    const { inside, outside } = resolveFileArgs(repoRoot, opts.cwd ?? repoRoot, opts.files);
+    changed = inside;
     if (outside.length > 0) {
       progress(
         `ignoring ${outside.length} path(s) outside the repository: ${outside.slice(0, 3).join(", ")}` +
