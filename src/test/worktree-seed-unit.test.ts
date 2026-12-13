@@ -164,17 +164,17 @@ test("orphan sweep: a deleted worktree's cache goes, shadow registration include
 
     // The agent finished: its worktree is removed, its cache is an orphan.
     git(root, "worktree", "remove", "--force", agent);
-    const removed = await sweepOrphanSiblings(root, { force: true });
+    const removed = await sweepOrphanSiblings(root);
     assert.deepEqual(removed, [path.basename(cacheDirFor(agent))]);
     assert.ok(!fs.existsSync(cacheDirFor(agent)), "orphaned cache removed");
     assert.ok(fs.existsSync(path.join(cacheDirFor(live), "shadow", ".git")), "a live sibling's cache is untouched");
     const list = git(root, "worktree", "list", "--porcelain");
     assert.ok(!list.includes(agentShadow), "the orphan's shadow is no longer registered in the repository");
 
-    // Throttled: a second sweep right away does not even look.
-    git(root, "worktree", "remove", "--force", live);
+    // Nothing left to remove: a cheap no-op. The next deleted worktree goes on the next open.
     assert.deepEqual(await sweepOrphanSiblings(root), []);
-    assert.deepEqual(await sweepOrphanSiblings(root, { force: true }), [path.basename(cacheDirFor(live))]);
+    git(root, "worktree", "remove", "--force", live);
+    assert.deepEqual(await sweepOrphanSiblings(root), [path.basename(cacheDirFor(live))]);
   } finally {
     if (prevRoot === undefined) delete process.env.IMPACT_CACHE_DIR;
     else process.env.IMPACT_CACHE_DIR = prevRoot;

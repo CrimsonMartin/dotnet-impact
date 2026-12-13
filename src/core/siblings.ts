@@ -26,7 +26,6 @@
  * (binlogs/complogs and the PDBs they point at embed the sibling's absolute
  * paths), coverage copies, last failures.
  */
-import * as crypto from "crypto";
 import * as fs from "fs";
 import * as path from "path";
 import { probeSource, readCacheMeta, removeOrphanCache, shadowCommonDir } from "./cachePrune";
@@ -42,8 +41,6 @@ const MAX_CANDIDATES = 6;
 /** Merge-base distance beyond which a sibling is not worth seeding from. */
 const MAX_DISTANCE = 500;
 export const SEED_MARKER = "seeded-from.json";
-const ORPHAN_SWEEP_STATE = ".orphan-sweep.json";
-const ORPHAN_SWEEP_INTERVAL_MS = 10 * 60 * 1000;
 
 /** True when seeding is switched off through the environment (IMPACT_SEED=0). */
 export function seedDisabledByEnv(): boolean {
@@ -79,16 +76,7 @@ function resolveReal(p: string): string {
 }
 
 // ---------------------------------------------------------------------------
-// Repository identity
-// ---------------------------------------------------------------------------
-
-/** Short id of a repository (for logs and state files). */
-export function repositoryId(commonDir: string): string {
-  return crypto.createHash("sha1").update(resolveReal(commonDir).toLowerCase()).digest("hex").slice(0, 12);
-}
-
-// ---------------------------------------------------------------------------
-// Sibling discovery
+// Sibling discovery (repository identity: util.gitCommonDirSync)
 // ---------------------------------------------------------------------------
 
 export interface SiblingCache {
@@ -384,6 +372,11 @@ function pathNeedles(dir: string): Buffer[] {
  *     sibling: exactly the state a `git checkout` of this commit inside the
  *     sibling shadow would leave, which is what Impact does every time HEAD
  *     moves. Sources that differ keep their fresh timestamps and rebuild.
+ *     Copied outputs and aligned sources both get their timestamp through
+ *     the same (monotonic) conversion, so "output not older than input"
+ *     carries over; Node sets times with roughly microsecond precision, so
+ *     only an output written less than a microsecond BEFORE one of its
+ *     inputs could compare as current here when it was not in the sibling.
  *
  * Preconditions checked by the caller: the sibling's shadow lock is held for
  * the duration, and the sibling shadow has no untracked files (an extra
@@ -458,7 +451,7 @@ export async function seedBuildOutputs(opts: {
         // APFS, ReFS), a full copy elsewhere; never a hard link (MSBuild and
         // Impact's own output fan-out overwrite files in place).
         fs.copyFileSync(s, d, fs.constants.COPYFILE_FICLONE);
-        fs.utimesSync(d, st.atime, st.mtime);
+        fs.utimesSync(d, st.atimeMs / 1000, st.mtimeMs / 1000);
         stats.files++;
         stats.bytes += st.size;
       } catch {
@@ -493,7 +486,7 @@ export async function seedBuildOutputs(opts: {
       const a = fs.statSync(s);
       const b = fs.statSync(d);
       if (!a.isFile() || !b.isFile() || a.size !== b.size) continue;
-      fs.utimesSync(d, a.atime, a.mtime);
+      fs.utimesSync(d, a.atimeMs / 1000, a.mtimeMs / 1000);
       stats.alignedSources++;
     } catch {
       /* missing on one side: leave it fresh */
@@ -612,6 +605,7 @@ async function seedFrom(
   c: Candidate,
   opts: SeedOptions
 ): Promise<SeedReport | undefined> {
+  const t0 = Date.now();
   const cache = cacheDirFor(repoRoot);
   const sibShadow = c.sib.shadowDir!;
   // Re-read under the lock: the shadow may have moved since ranking.
@@ -690,7 +684,8 @@ async function seedFrom(
   report.summary =
     `seeded from ${where}: ${bits.join(", ")}` +
     (sameState ? "" : ` [${c.distance} commit(s) apart, ${diff.size} differing file(s)]`) +
-    (report.buildSkipped && report.buildSkipped !== "disabled" ? ` [build outputs not seeded: ${report.buildSkipped}]` : "");
+    (report.buildSkipped && report.buildSkipped !== "disabled" ? ` [build outputs not seeded: ${report.buildSkipped}]` : "") +
+    ` in ${Date.now() - t0} ms`;
   writeJsonAtomic(path.join(cache, SEED_MARKER), {
     v: 1,
     at: new Date().toISOString(),
@@ -763,28 +758,21 @@ async function seedDiscovery(
 
 /**
  * Remove caches of deleted checkouts of the same repository (an agent's
- * worktree removed after its task), shadow registration included. Runs at
- * most every ten minutes per repository, so orphaned multi-GB caches do not
- * wait for the daily prune. Busy caches are skipped by removeOrphanCache.
+ * worktree removed after its task), shadow registration included, so
+ * orphaned multi-GB caches do not wait for the daily prune. The scan reads
+ * one small file per cache directory, cheap enough for every open (the
+ * runner does it once per process); an agent that creates a worktree per
+ * task every few seconds still leaves at most one orphan behind. Busy
+ * caches are skipped by removeOrphanCache.
  */
 export async function sweepOrphanSiblings(
   repoRoot: string,
-  opts: { log?: (m: string) => void; now?: number; force?: boolean } = {}
+  opts: { log?: (m: string) => void; now?: number } = {}
 ): Promise<string[]> {
   const commonDir = gitCommonDirSync(repoRoot);
   if (!commonDir) return [];
   const root = cacheRoot();
   const now = opts.now ?? Date.now();
-  const state = path.join(root, ORPHAN_SWEEP_STATE);
-  const id = repositoryId(commonDir);
-  const all = readJson<Record<string, number>>(state) ?? {};
-  if (!opts.force && now - (all[id] ?? 0) < ORPHAN_SWEEP_INTERVAL_MS) return [];
-  try {
-    all[id] = now;
-    writeJsonAtomic(state, all);
-  } catch {
-    /* read-only root: sweep anyway */
-  }
   const removed: string[] = [];
   for (const sib of findSiblingCaches(repoRoot, commonDir, root)) {
     // Only a recorded checkout that is provably gone; an unknown owner is the

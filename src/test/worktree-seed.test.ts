@@ -202,7 +202,7 @@ test("new worktree: seeded from its sibling, never stale", { timeout: 1_800_000 
     releaseCacheUse(clean);
     git(root, "worktree", "remove", "--force", clean);
     worktrees.splice(worktrees.indexOf(clean), 1);
-    const removed = await sweepOrphanSiblings(root, { force: true });
+    const removed = await sweepOrphanSiblings(root);
     assert.ok(removed.includes(path.basename(gone)), `swept: ${JSON.stringify(removed)}`);
     assert.ok(!fs.existsSync(gone));
     assert.ok(!git(root, "worktree", "list", "--porcelain").includes(goneShadow));

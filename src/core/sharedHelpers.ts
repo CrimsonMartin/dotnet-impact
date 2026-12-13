@@ -153,10 +153,10 @@ export async function ensureSharedHelper(spec: HelperSpec): Promise<{ dll: strin
  * most recently used one, once unused for `unusedDays`, plus leftovers of
  * interrupted builds. Locked keys are skipped. Returns removed directory names.
  */
-export async function pruneSharedHelpers(opts: { unusedDays?: number; now?: number; dryRun?: boolean } = {}): Promise<
-  Array<{ name: string; dir: string }>
-> {
-  const root = helpersRoot();
+export async function pruneSharedHelpers(
+  opts: { unusedDays?: number; now?: number; dryRun?: boolean; cacheRoot?: string } = {}
+): Promise<Array<{ name: string; dir: string }>> {
+  const root = opts.cacheRoot ? path.join(opts.cacheRoot, HELPERS_DIR) : helpersRoot();
   const now = opts.now ?? Date.now();
   const maxAge = (opts.unusedDays ?? 14) * 24 * 60 * 60 * 1000;
   let names: string[];

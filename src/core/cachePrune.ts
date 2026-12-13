@@ -999,7 +999,7 @@ export async function pruneCaches(opts: PruneOptions = {}): Promise<PruneReport 
     }
     let helpers: string[] = [];
     try {
-      helpers = (await pruneSharedHelpers({ dryRun, now })).map((h) => h.name);
+      helpers = (await pruneSharedHelpers({ dryRun, now, cacheRoot: root })).map((h) => h.name);
     } catch (e) {
       log(`cache: could not prune shared helper builds: ${e instanceof Error ? e.message : String(e)}`);
     }
