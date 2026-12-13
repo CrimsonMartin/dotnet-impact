@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.0
 
 - `impact run --daemon` / `IMPACT_DAEMON=1` no longer start a daemon for a
   run that cannot use one (no impact map, nothing affected, no dotnet, no
