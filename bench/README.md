@@ -78,3 +78,31 @@ steady-state; reported `steady_median_ms` uses passes 2+.
 | `resync` | per-save `prepare()` with one dirty file |
 | `edit_cycle` | N real method-body edits through the fast path (per-edit wall time, fastpath hits) |
 | `refreshPending_2` | classic-coverage refresh of 2 classes |
+
+## Startup bench
+
+`startup.mjs` times what a user waits for when the editor is REOPENED on a
+repo, phase by phase, mirroring `extension.ts activate()`. `--scenario` picks
+what happened while it was closed (applied before every session):
+
+| scenario | what changed while closed |
+|----------|---------------------------|
+| `warm` | nothing |
+| `cold` | first open ever (the per-repo cache is deleted before each session) |
+| `session-edit` | nothing since the last session, in which two test projects were edited and rebuilt by saves |
+| `edit-test` | one `.cs` in a test project |
+| `edit-src` | one `.cs` in a non-test project |
+| `commit` | one committed `.cs` edit (HEAD moved) |
+| `touch-fixture` | a content file (`.xml`/`.json`/`.txt`) in a test project |
+
+```bash
+node bench/startup.mjs --root /tmp/fixture --scenario edit-test --no-saves --startup-run --runs 5 --out /tmp/edit-test.json
+```
+
+`ready_ms` is the time until the tree is final; `startup_run` (with
+`--startup-run`) is the affected-test run the extension starts for files that
+changed while closed, and `verified_ms` their sum; `confirm` is the
+background framework listing that follows a metadata-first discovery
+(`--authoritative` makes discovery wait for the framework listing instead).
+Medians of sessions 2..N; run both labels back to back, other load on the
+machine moves these numbers a lot.

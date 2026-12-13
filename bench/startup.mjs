@@ -39,6 +39,12 @@
 //                   worktree has to follow it)
 //   touch-fixture   a non-code content file (.xml/.json/.txt) inside a test
 //                   project got a new mtime
+//   session-edit    the everyday reopen: in the PREVIOUS session the user
+//                   edited a test file in each of the two largest test
+//                   projects and saved (the shadow was rebuilt, as a save
+//                   does), then closed the editor. Nothing changed since,
+//                   but the discovery cache still describes the tree as it
+//                   was before those edits.
 //
 // The edited file is picked from the project graph (the test project with the
 // most .cs files; the non-test project most test projects depend on) unless
@@ -76,7 +82,7 @@ const startupRun = argv.includes("--startup-run");
 const authoritative = argv.includes("--authoritative");
 const scenario = get("--scenario", "warm");
 const editOverride = get("--edit", null);
-const SCENARIOS = ["warm", "cold", "edit-test", "edit-src", "commit", "touch-fixture"];
+const SCENARIOS = ["warm", "cold", "edit-test", "edit-src", "commit", "touch-fixture", "session-edit"];
 if (!root || !SCENARIOS.includes(scenario)) {
   console.error(
     "usage: node bench/startup.mjs --root <fixtureDir> [--ext <repoDir>] [--label L] [--runs N]\n" +
@@ -91,7 +97,7 @@ const { Runner } = await load("runner.js");
 const { HotPatcher } = await load("hotpatch.js");
 const { SessionRunner } = await load("vstestSession.js");
 const { cacheDirFor, toRepoRelative } = await load("util.js");
-const { testProjects, buildProjectGraph } = await load("projects.js");
+const { testProjects, buildProjectGraph, projectForFile } = await load("projects.js");
 const { classOf } = await load("discover.js");
 const locate = await load("locate.js");
 // Present once the tree model lives in core (it used to be inline in
@@ -169,9 +175,9 @@ function filesUnder(dir, re, into = []) {
   return into;
 }
 
-/** Pick the file a scenario edits; repo-relative, deterministic for a given tree. */
-function pickTarget() {
-  if (editOverride) return editOverride;
+/** Pick the file(s) a scenario edits; repo-relative, deterministic for a given tree. */
+function pickTargets() {
+  if (editOverride) return [editOverride];
   const graph = buildProjectGraph(root);
   const all = [...graph.projects.values()];
   const tests = all.filter((p) => p.isTestProject);
@@ -183,13 +189,13 @@ function pickTarget() {
       (f) => !all.some((q) => q !== p && q.dir.startsWith(p.dir + path.sep) && f.startsWith(q.dir + path.sep))
     );
   const middle = (xs) => xs[Math.floor(xs.length / 2)];
-  if (scenario === "edit-test") {
-    const best = tests.map((p) => own(p, /\.cs$/)).sort((a, b) => b.length - a.length)[0];
-    return best?.length ? rel(middle(best)) : null;
+  if (scenario === "edit-test" || scenario === "session-edit") {
+    const ranked = tests.map((p) => own(p, /\.cs$/)).filter((cs) => cs.length > 0).sort((a, b) => b.length - a.length);
+    return ranked.slice(0, scenario === "session-edit" ? 2 : 1).map((cs) => rel(middle(cs)));
   }
   if (scenario === "touch-fixture") {
     const best = tests.map((p) => own(p, /\.(xml|json|txt)$/i)).sort((a, b) => b.length - a.length)[0];
-    return best?.length ? rel(middle(best)) : null;
+    return best?.length ? [rel(middle(best))] : [];
   }
   // edit-src / commit: the non-test project most test projects depend on.
   const reach = (p, seen = new Set()) => {
@@ -206,21 +212,22 @@ function pickTarget() {
   for (const t of tests) for (const d of reach(t)) if (!d.isTestProject) score.set(d, (score.get(d) ?? 0) + 1);
   const best = [...score.entries()].sort((a, b) => b[1] - a[1] || (a[0].csproj < b[0].csproj ? -1 : 1))[0]?.[0];
   const cs = best ? own(best, /\.cs$/) : [];
-  return cs.length ? rel(middle(cs)) : null;
+  return cs.length ? [rel(middle(cs))] : [];
 }
 
 const mutating = scenario !== "warm" && scenario !== "cold";
-const target = mutating ? pickTarget() : null;
-if (mutating && !target) {
+const targets = mutating ? pickTargets() : [];
+if (mutating && targets.length === 0) {
   console.error(`scenario ${scenario}: no suitable file found under ${root}; pass --edit <file>`);
   process.exit(2);
 }
-const targetAbs = target ? path.join(root, target) : null;
-const targetOriginal = targetAbs && scenario !== "touch-fixture" ? fs.readFileSync(targetAbs, "utf8") : null;
+const originals = new Map(
+  scenario === "touch-fixture" ? [] : targets.map((t) => [t, fs.readFileSync(path.join(root, t), "utf8")])
+);
 const gitIn = (args) => execFileSync("git", args, { cwd: root, stdio: ["ignore", "pipe", "pipe"] }).toString();
 
 /** Apply the scenario's out-of-session change before session `n`. */
-function mutate(n) {
+async function mutate(n) {
   if (scenario === "warm") return;
   if (scenario === "cold") {
     fs.rmSync(cacheDirFor(root), { recursive: true, force: true });
@@ -233,24 +240,40 @@ function mutate(n) {
   }
   if (scenario === "touch-fixture") {
     const now = new Date();
-    fs.utimesSync(targetAbs, now, now);
+    for (const t of targets) fs.utimesSync(path.join(root, t), now, now);
     return;
   }
   const line = `// impact startup bench ${scenario} ${Date.now()}-${n}\n`;
   if (scenario === "commit") {
-    fs.appendFileSync(targetAbs, line);
-    gitIn(["add", "--", target]);
+    for (const t of targets) fs.appendFileSync(path.join(root, t), line);
+    gitIn(["add", "--", ...targets]);
     gitIn(["-c", "user.name=bench", "-c", "user.email=bench@example.invalid", "commit", "-q", "--no-verify", "-m", `bench: startup commit scenario ${n}`]);
     return;
   }
-  fs.writeFileSync(targetAbs, targetOriginal + line);
+  for (const t of targets) fs.writeFileSync(path.join(root, t), originals.get(t) + line);
+  if (scenario === "session-edit") {
+    // The previous session: its saves rebuilt the edited test projects in the
+    // shadow and re-baselined the change digest. It never re-ran discovery.
+    const previous = new Runner(root);
+    try {
+      await previous.prepare();
+      const graph = previous.projectGraph();
+      const rels = targets.map((t) => toRepoRelative(root, projectForFile(graph, path.join(root, t)).csproj));
+      await previous.buildShadowProjects(rels);
+      previous.recordSourceDigest();
+    } finally {
+      previous.staticMapper?.dispose?.();
+    }
+  }
 }
 function restore() {
-  if (targetOriginal !== null && scenario !== "commit") fs.writeFileSync(targetAbs, targetOriginal);
+  if (scenario === "commit") return;
+  for (const [t, text] of originals) fs.writeFileSync(path.join(root, t), text);
 }
-if (target) {
-  // Only the top-level directory: fixture names can be private.
-  console.log(`scenario ${scenario}: one file under ${target.split("/")[0]}/ changes before each session`);
+if (targets.length > 0) {
+  // Only the top-level directories: file names can be private.
+  const tops = [...new Set(targets.map((t) => t.split("/")[0]))].join("/, ");
+  console.log(`scenario ${scenario}: ${targets.length} file(s) under ${tops}/ change before each session`);
 }
 
 const supportFile = path.join(root, "src/Core/Support.cs");
@@ -266,7 +289,7 @@ for (let n = 1; n <= runs; n++) {
   const log = (m) => logs.push(m);
   let runner;
   let hot;
-  mutate(n);
+  await mutate(n);
   try {
     rec.ctor = (await timed(() => {
       runner = new Runner(root);

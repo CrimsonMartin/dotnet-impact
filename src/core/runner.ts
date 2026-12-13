@@ -484,8 +484,6 @@ export class Runner {
       onPhase?: (message: string) => void;
       /** Test seam: replaces `dotnet test --list-tests` per project. */
       discoverImpl?: (csproj: string, cwd: string, noBuild: boolean, signal?: AbortSignal) => Promise<string[]>;
-      /** Test seam: replaces the build check before listing. */
-      buildImpl?: (csprojAbs: string) => Promise<void>;
     } = {}
   ): Promise<DiscoveryConfirmation | null> {
     if (!this.hasUnconfirmedDiscovery()) return null;
@@ -502,9 +500,10 @@ export class Runner {
     }
     if (pending.length === 0 || opts.signal?.aborted) return null;
 
-    // The assemblies were current when the metadata was read; make sure they
-    // still are (a no-op when nothing was touched since).
-    const buildFailed = await this.buildForDiscovery(pending, opts);
+    // No build: the metadata was read from assemblies built for exactly this
+    // source stamp, and whatever replaced them since was built from the same
+    // sources. A project whose assembly is gone fails its listing below and
+    // simply stays unconfirmed.
     const discover = opts.discoverImpl ?? discoverTests;
     const confirmed: string[] = [];
     const differences: DiscoveryConfirmation["differences"] = {};
@@ -515,7 +514,6 @@ export class Runner {
           const i = next++;
           if (i >= pending.length || opts.signal?.aborted) return;
           const d = pending[i];
-          if (buildFailed.size > 0 && this.relClosure(d.rel).some((r) => buildFailed.has(r))) continue;
           opts.onPhase?.(`confirming tests of ${d.p.name}`);
           let listed: string[];
           try {
