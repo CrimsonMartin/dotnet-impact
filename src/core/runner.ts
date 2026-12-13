@@ -198,6 +198,7 @@ export class Runner {
     // Captured BEFORE the sync reads git status: everything modified before
     // this instant is guaranteed to be in the shadow afterwards.
     this.syncedAtMs = Date.now();
+    this.fingerprintMemo.clear();
     await syncOverlay(this.shadow);
     this.graph = buildProjectGraph(this.repoRoot);
     // Instrument only first-party assemblies (derived from the graph, not config).
@@ -214,8 +215,12 @@ export class Runner {
    */
   async resyncShadow(): Promise<void> {
     if (!this.shadow) return;
+    // Taken before the sync reads the tree, as in prepare(): a file modified
+    // while the sync runs may or may not have made it into the shadow.
+    const startedAt = Date.now();
     await syncOverlay(this.shadow);
-    this.syncedAtMs = Date.now(); // watermark advances only on a successful sync
+    this.syncedAtMs = startedAt; // watermark advances only on a successful sync
+    this.fingerprintMemo.clear();
   }
 
   projectGraph(): ProjectGraph {
@@ -685,6 +690,15 @@ export class Runner {
       // Build outputs are never inputs; a repo without bin/obj gitignored must
       // not have generated files (obj/*.cs, deps.json, ...) drive selection.
       .filter((f) => !/(^|\/)(bin|obj)\//i.test(f));
+    // Changes no run has accounted for yet are part of this change: files of
+    // a build that failed, of a save whose run was pushed aside, or that
+    // moved on disk without a save (see builtSources). Their tests have not
+    // seen them either.
+    if (this.builtSources.size > 0) {
+      const named = new Set(rel);
+      const testRels = testProjects(graph).map((p) => toRepoRelative(this.repoRoot, p.csproj));
+      for (const f of this.unaccountedChanges(testRels).files) if (!named.has(f)) rel.push(f);
+    }
     const classes = this.map.affectedClasses(rel, unknown);
 
     // #31: learned binding edges extend STATIC rows at query time (measured
@@ -745,6 +759,114 @@ export class Runner {
     const p = path.join(cacheDirFor(this.repoRoot), "last-failures.json");
     fs.mkdirSync(path.dirname(p), { recursive: true });
     fs.writeFileSync(p, JSON.stringify([...this.lastFailures]));
+  }
+
+  // ---- what the binaries on disk, and the live testhosts, were made from ----
+  //
+  // A hot patch carries exactly the files it is given, and a minimal build
+  // compiles exactly the projects whose stamps moved. Both are only correct
+  // when the caller's idea of "what changed" is complete, and it is not always:
+  // a save run superseded by an explicit run, an external change the watcher
+  // ignored (dirty editor, watcher off), a run that threw. So the runner keeps
+  // its own record, per source file, of the content the last successful build
+  // of each project compiled (`builtSources`) and of what has been hot-patched
+  // on top of that since (`patchedSources`, valid for one delta epoch). Before
+  // a fast path, every file in the closure of the run's test projects that
+  // differs from that record joins the delta, named by the caller or not.
+
+  /** Per project (repo-relative csproj): source file -> "mtime:size" its dll on disk was built from. */
+  private readonly builtSources = new Map<string, Map<string, string>>();
+  /** Files hot-patched this epoch: file -> the "mtime:size" the live hosts now hold. */
+  private readonly patchedSources = new Map<string, string>();
+  /** The delta epoch `patchedSources` belongs to; any other epoch makes it void. */
+  private patchedEpoch = -1;
+  /** One directory walk per project per sync: selection, the fast path and the build all read it. */
+  private readonly fingerprintMemo = new Map<string, Map<string, string>>();
+
+  private fingerprintsOf(info: ProjectInfo): Map<string, string> {
+    const key = path.resolve(info.csproj).toLowerCase();
+    let fp = this.fingerprintMemo.get(key);
+    if (!fp) {
+      fp = sourceFingerprints(this.repoRoot, info.dir);
+      this.fingerprintMemo.set(key, fp);
+    }
+    return fp;
+  }
+
+  private projectsFeeding(testRels: Iterable<string>): ProjectInfo[] {
+    const roots: ProjectInfo[] = [];
+    for (const rel of testRels) {
+      const info = this.projectInfoFor(rel);
+      if (info) roots.push(info);
+    }
+    return referenceClosure(this.projectGraph(), roots);
+  }
+
+  /**
+   * Record that the dlls on disk for `projects` were built from the sources
+   * as they are fingerprinted now (the walk is memoized per sync, so "now"
+   * is no later than the first look after the shadow was synced). A file
+   * modified at or after that sync may postdate the shadow copy that was
+   * compiled (#16): it is left out, so it reads as changed next time. `keep`
+   * are files whose previous record must stand (the files being saved, when
+   * a previous session's build is adopted around them).
+   */
+  private recordBuiltSources(projects: ProjectInfo[], keep: Set<string> = new Set()): void {
+    for (const info of projects) {
+      const rel = toRepoRelative(this.repoRoot, info.csproj);
+      const previous = this.builtSources.get(rel);
+      const record = new Map<string, string>();
+      for (const [file, fp] of this.fingerprintsOf(info)) {
+        if (keep.has(file)) {
+          const before = previous?.get(file);
+          if (before !== undefined) record.set(file, before);
+          continue;
+        }
+        if (Number(fp.split(":")[0]) >= this.syncedAtMs) continue;
+        record.set(file, fp);
+        this.patchedSources.delete(file); // the build supersedes the patch
+      }
+      this.builtSources.set(rel, record);
+    }
+  }
+
+  /** After a fast-path hit: the live hosts now hold these files as they are on disk. */
+  private recordPatchedSources(files: string[]): void {
+    const epoch = this.hot?.epochId ?? -1;
+    if (this.patchedEpoch !== epoch) this.patchedSources.clear();
+    this.patchedEpoch = epoch;
+    const graph = this.projectGraph();
+    for (const file of files) {
+      const owner = projectForFile(graph, path.join(this.repoRoot, file));
+      const fp = owner ? this.fingerprintsOf(owner).get(file) : undefined;
+      if (fp === undefined || Number(fp.split(":")[0]) >= this.syncedAtMs) this.patchedSources.delete(file);
+      else this.patchedSources.set(file, fp);
+    }
+  }
+
+  /**
+   * Source files in the reference closure of `testRels` whose content on
+   * disk is not what the binaries (and, within the current delta epoch, the
+   * live hosts) were made from: edited, added or deleted since, whether or
+   * not anyone reported them. `unverified` names a closure project this
+   * session has no record for at all — nothing can be said about it.
+   */
+  unaccountedChanges(testRels: Iterable<string>): { files: string[]; unverified?: string } {
+    const patched =
+      this.hot && this.patchedEpoch === this.hot.epochId ? this.patchedSources : new Map<string, string>();
+    const files: string[] = [];
+    let unverified: string | undefined;
+    for (const info of this.projectsFeeding(testRels)) {
+      const built = this.builtSources.get(toRepoRelative(this.repoRoot, info.csproj));
+      if (!built) {
+        unverified ??= info.name;
+        continue;
+      }
+      const now = this.fingerprintsOf(info);
+      for (const [file, fp] of now) if ((patched.get(file) ?? built.get(file)) !== fp) files.push(file);
+      for (const file of built.keys()) if (!now.has(file)) files.push(file);
+    }
+    return { files, unverified };
   }
 
   /** Byte-identity of a dependency copy, remembered by both files' size and mtime. */
@@ -1121,9 +1243,26 @@ export class Runner {
             `holds an older copy of a referenced project — using build path`
         );
       } else {
-        fastPatched = await this.hotpatch
-          .tryFastPath(affected.changedFiles, this.projectGraph(), binlogs)
-          .catch(() => false);
+        // The delta must carry every file that differs from what the hosts
+        // hold, not just the ones this save names: a change nobody reported
+        // (see builtSources) would otherwise stay out of the hosts for good
+        // while its tests keep passing on the old code.
+        const pending = this.unaccountedChanges(allRels);
+        const named = new Set(affected.changedFiles);
+        const unnamed = pending.files.filter((f) => !named.has(f));
+        if (pending.unverified) {
+          this.logSink(`hotpatch: no build of ${pending.unverified} seen this session — using build path`);
+        } else {
+          if (unnamed.length > 0) {
+            this.logSink(
+              `hotpatch: ${unnamed.length} file(s) changed without a save reaching this run ` +
+                `(${unnamed.slice(0, 5).join(", ")}${unnamed.length > 5 ? ", …" : ""}) — included`
+            );
+          }
+          const files = [...affected.changedFiles, ...unnamed];
+          fastPatched = await this.hotpatch.tryFastPath(files, this.projectGraph(), binlogs).catch(() => false);
+          if (fastPatched) this.recordPatchedSources(files);
+        }
       }
       // Hosts started on the strength of that proof must not outlive a save
       // that then needs a build after all (rude edit, compile error): were
@@ -1452,6 +1591,10 @@ export class Runner {
           `${baselines} baseline(s) in ${loadsMs}ms`
       );
     }
+    // Proven: these dlls are the sources on disk, the files being saved
+    // aside — those stay as they were recorded (or unrecorded) and so join
+    // the delta.
+    this.recordBuiltSources(check.projects.map((p) => p.info), new Set(exemptRel));
     return { ok: true, blocked: false, reason: "", startedDlls: started, baselines };
   }
 
@@ -1616,6 +1759,7 @@ export class Runner {
         return { ok: false, reason: signal?.aborted ? "" : "testhost did not start", startedDlls: [], baselineRels };
       }
     }
+    this.recordBuiltSources(check.projects.map((p) => p.info));
     return { ok: true, reason: "", startedDlls: started, baselineRels };
   }
 
@@ -1655,6 +1799,9 @@ export class Runner {
     let ok = true;
     let output = "";
     const failedRels: string[] = [];
+    // Looked at before anything compiles: what this build is about to turn
+    // into dlls (see builtSources).
+    for (const info of this.projectsFeeding(allRels)) this.fingerprintsOf(info);
     if (!(await this.minimalBuild(allRels, signal))) {
       for (const rel of allRels) {
         if (signal?.aborted) break;
@@ -1688,6 +1835,12 @@ export class Runner {
           /* ignore */
         }
       }
+    }
+    if (!signal?.aborted) {
+      // A test project that built, built its whole closure; one that failed
+      // says nothing about the projects it shares with the others.
+      const failed = new Set(failedRels);
+      this.recordBuiltSources(this.projectsFeeding([...allRels].filter((rel) => !failed.has(rel))));
     }
     return { ok, output, failedRels };
   }

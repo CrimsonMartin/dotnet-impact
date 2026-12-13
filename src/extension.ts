@@ -671,6 +671,28 @@ const knownResults = new Map<string, KnownResult>();
 
 /** The in-flight run, so a newer save can supersede it. */
 let activeRun: { ctrl: AbortController; files: string[] | undefined } | undefined;
+/**
+ * Files of a save run that an explicit run (tree, coverage) superseded. An
+ * explicit run carries no files, so nothing would ever run these saves'
+ * tests: they are handed back to live testing once the explicit run is done.
+ */
+const orphanedSaves = new Set<string>();
+
+/** Abort the in-flight run for a run that carries no files of its own; keep what it was running for. */
+function supersedeForExplicitRun(): void {
+  if (!activeRun) return;
+  activeRun.ctrl.abort();
+  for (const f of activeRun.files ?? []) orphanedSaves.add(f);
+}
+
+/** Idle again after an explicit run: the saves it pushed aside run now (or wait for resume when paused). */
+function requeueOrphanedSaves(): void {
+  if (activeRun || orphanedSaves.size === 0 || !liveTesting) return;
+  const files = [...orphanedSaves];
+  orphanedSaves.clear();
+  liveTesting.noteChanged(files);
+}
+
 /** Serializes shadow access: runs execute one at a time, in order. */
 let runChain: Promise<void> = Promise.resolve();
 let refreshAbort: AbortController | undefined;
@@ -693,12 +715,18 @@ async function executeRun(
   confirmAbort?.abort();
   warmAbort?.abort();
   clearTimeout(idleTimer);
-  if (activeRun) {
-    activeRun.ctrl.abort();
-    // Carry the superseded run's files into this one so its tests still run.
-    if (activeRun.files && changedFiles) {
-      changedFiles = [...new Set([...activeRun.files, ...changedFiles])];
+  if (changedFiles) {
+    if (activeRun) {
+      activeRun.ctrl.abort();
+      // Carry the superseded run's files into this one so its tests still run.
+      if (activeRun.files) changedFiles = [...new Set([...activeRun.files, ...changedFiles])];
     }
+    if (orphanedSaves.size > 0) {
+      changedFiles = [...new Set([...orphanedSaves, ...changedFiles])];
+      orphanedSaves.clear();
+    }
+  } else {
+    supersedeForExplicitRun();
   }
   const ctrl = new AbortController();
   token?.onCancellationRequested(() => ctrl.abort());
@@ -716,6 +744,7 @@ async function executeRun(
   // Idle again: resume confirming metadata-listed projects, if any are left.
   if (!activeRun) void kickConfirm();
   armIdleRelease();
+  requeueOrphanedSaves();
 }
 
 async function doRun(
@@ -816,7 +845,7 @@ async function coverageRunHandler(
   confirmAbort?.abort();
   warmAbort?.abort();
   clearTimeout(idleTimer);
-  activeRun?.ctrl.abort();
+  supersedeForExplicitRun();
   const ctrl = new AbortController();
   token.onCancellationRequested(() => ctrl.abort());
   const mine = { ctrl, files: undefined as string[] | undefined };
@@ -832,6 +861,7 @@ async function coverageRunHandler(
   // Idle again: resume confirming metadata-listed projects, if any are left.
   if (!activeRun) void kickConfirm();
   armIdleRelease();
+  requeueOrphanedSaves();
 }
 
 async function doCoverageRun(request: vscode.TestRunRequest, signal: AbortSignal): Promise<void> {
