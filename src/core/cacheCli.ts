@@ -9,6 +9,7 @@
  * as current and is never evicted. clear needs a repository.
  */
 import {
+  BUDGET_PROTECT_DAYS,
   clearRepoCache,
   DEFAULT_MAX_SIZE_GB,
   DEFAULT_STALE_DAYS,
@@ -78,7 +79,7 @@ export async function runCacheCommand(
       out(report.summary || "cache: nothing to prune");
       out(
         `cache: ${formatBytes(report.totalBefore)} -> ${formatBytes(report.totalAfter)}` +
-          (report.overBudget ? ` (still over the ${formatBytes(maxSizeBytes)} budget: the rest is in use)` : "")
+          (report.overBudget ? ` (still over the ${formatBytes(maxSizeBytes)} budget: the rest is in use or was used in the last ${BUDGET_PROTECT_DAYS} days)` : "")
       );
       return 0;
     }
