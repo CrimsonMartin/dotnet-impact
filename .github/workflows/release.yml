@@ -26,7 +26,39 @@ permissions:
   id-token: write        # required to mint the OIDC token for Entra
 
 jobs:
+  # The full suite with only the .NET 11 SDK visible (as ci.yml's test-sdk11);
+  # the release job below runs it on SDK 10. Nothing is published unless both
+  # pass.
+  test-sdk11:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 11.0.x
+        env:
+          DOTNET_INSTALL_DIR: /home/runner/.dotnet-11
+      # The fixtures target net10.0/net8.0, so those runtimes (not SDKs) are
+      # added to the same root.
+      - name: Add the .NET 10 and 8 runtimes
+        run: |
+          curl -sSL -o "$RUNNER_TEMP/dotnet-install.sh" https://dot.net/v1/dotnet-install.sh
+          for channel in 10.0 8.0; do
+            bash "$RUNNER_TEMP/dotnet-install.sh" --channel "$channel" --runtime dotnet --install-dir /home/runner/.dotnet-11
+          done
+      - run: dotnet --list-sdks && dotnet --list-runtimes
+      - run: npm test
+
   release:
+    needs: test-sdk11
     runs-on: ubuntu-latest
     timeout-minutes: 60
     environment: release # must match the federated credential subject

@@ -103,12 +103,11 @@ jobs:
           path: bench/results/smoke/
           retention-days: 14
 
-  # Informational: the full suite with only the .NET 11 SDK visible. Not
-  # required; the SDK 10 `test` job stays the gate.
+  # The full suite with only the .NET 11 SDK visible. A gate, like the
+  # SDK 10 `test` job: both SDKs are supported.
   test-sdk11:
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
