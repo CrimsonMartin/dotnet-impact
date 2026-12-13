@@ -68,6 +68,12 @@ test("minimalBuild: an edit landing after the overlay sync still rebuilds on the
       const outDir = path.join(path.dirname(csprojShadowAbs), "bin", "Debug", "net10.0");
       fs.mkdirSync(outDir, { recursive: true });
       fs.writeFileSync(path.join(outDir, `${name}.dll`), "");
+      // ...and the reference assembly an SDK build writes: its content is
+      // the project's API surface, unchanged here, so dependents of a
+      // rebuilt project are not rebuilt with it.
+      const refDir = path.join(path.dirname(csprojShadowAbs), "obj", "Debug", "net10.0", "ref");
+      fs.mkdirSync(refDir, { recursive: true });
+      fs.writeFileSync(path.join(refDir, `${name}.dll`), "surface");
       return { code: 0 };
     };
     const testRels = new Set(["tests/T/T.csproj"]);

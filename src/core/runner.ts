@@ -1,3 +1,4 @@
+import * as crypto from "crypto";
 import * as fs from "fs";
 import * as path from "path";
 import { BuildDiagnostic, mapShadowToRepo, parseMsbuildOutput } from "./buildDiagnostics";
@@ -127,7 +128,22 @@ export class Runner {
    */
   mtpSessions: import("./mtpSession").MtpSessionRunner | null = null;
   /** Optional hot-patch fast path (method-body edits patch live testhosts). */
-  hotpatch: import("./hotpatch").HotPatcher | null = null;
+  get hotpatch(): import("./hotpatch").HotPatcher | null {
+    return this.hot;
+  }
+  set hotpatch(hot: import("./hotpatch").HotPatcher | null) {
+    this.hot = hot;
+    // An epoch that committed deltas and then ends leaves every live host on
+    // code that is neither on disk nor in any baseline (see HotPatcher.reset).
+    if (hot) hot.releaseHosts = () => this.releaseAllHosts();
+  }
+  private hot: import("./hotpatch").HotPatcher | null = null;
+
+  /** Stop every warm testhost; the next run of a project starts its host from the dlls on disk. */
+  private releaseAllHosts(): void {
+    if (this.sessions?.available) void this.sessions.releaseAll().catch(() => undefined);
+    void this.mtpSessions?.releaseAll().catch(() => undefined);
+  }
   /**
    * Optional warm coverage pipeline for live map refresh (#3): resident
    * dotnet-coverage session + instrumented copies + dedicated warm hosts.
@@ -204,6 +220,7 @@ export class Runner {
     // Captured BEFORE the sync reads git status: everything modified before
     // this instant is guaranteed to be in the shadow afterwards.
     this.syncedAtMs = Date.now();
+    this.fingerprintMemo.clear();
     await syncOverlay(this.shadow);
     if (this.seedRestorePending) {
       // A seeded shadow may reach its first minimal build (no restore of its
@@ -257,8 +274,12 @@ export class Runner {
    */
   async resyncShadow(): Promise<void> {
     if (!this.shadow) return;
+    // Taken before the sync reads the tree, as in prepare(): a file modified
+    // while the sync runs may or may not have made it into the shadow.
+    const startedAt = Date.now();
     await syncOverlay(this.shadow);
-    this.syncedAtMs = Date.now(); // watermark advances only on a successful sync
+    this.syncedAtMs = startedAt; // watermark advances only on a successful sync
+    this.fingerprintMemo.clear();
   }
 
   projectGraph(): ProjectGraph {
@@ -719,8 +740,6 @@ export class Runner {
   }
 
   computeAffected(changedFiles: string[]): AffectedSet {
-    const graph = this.projectGraph();
-    const unknown: string[] = [];
     const rel = changedFiles
       .map((f) =>
         path.isAbsolute(f) ? toRepoRelative(this.repoRoot, f) : f.split(path.sep).join("/")
@@ -728,6 +747,29 @@ export class Runner {
       // Build outputs are never inputs; a repo without bin/obj gitignored must
       // not have generated files (obj/*.cs, deps.json, ...) drive selection.
       .filter((f) => !/(^|\/)(bin|obj)\//i.test(f));
+    const selected = this.selectFor(rel);
+    if (this.builtSources.size === 0) return selected;
+    // Changes no run has accounted for yet are part of this change: files of
+    // a build that failed, of a save whose run was pushed aside, or that
+    // moved on disk without a save (see builtSources). Their tests have not
+    // seen them either. Only within the reference closure of what this change
+    // runs anyway: the run will build or patch those files regardless, while
+    // a file left broken in an unrelated project must not drag its build
+    // into every save.
+    const testRels = new Set(selected.fallbackProjects.map((p) => toRepoRelative(this.repoRoot, p.csproj)));
+    for (const cls of selected.classes) {
+      const owner = this.map.entry(cls)?.csproj;
+      if (owner) testRels.add(owner);
+    }
+    const named = new Set(rel);
+    const pending = this.unaccountedChanges(testRels).files.filter((f) => !named.has(f));
+    return pending.length > 0 ? this.selectFor([...rel, ...pending]) : selected;
+  }
+
+  /** Selection for repo-relative changed files: mapped classes plus project-level fallbacks. */
+  private selectFor(rel: string[]): AffectedSet {
+    const graph = this.projectGraph();
+    const unknown: string[] = [];
     const classes = this.map.affectedClasses(rel, unknown);
 
     // #31: learned binding edges extend STATIC rows at query time (measured
@@ -790,13 +832,231 @@ export class Runner {
     fs.writeFileSync(p, JSON.stringify([...this.lastFailures]));
   }
 
+  // ---- what the binaries on disk, and the live testhosts, were made from ----
+  //
+  // A hot patch carries exactly the files it is given, and a minimal build
+  // compiles exactly the projects whose stamps moved. Both are only correct
+  // when the caller's idea of "what changed" is complete, and it is not always:
+  // a save run superseded by an explicit run, an external change the watcher
+  // ignored (dirty editor, watcher off), a run that threw. So the runner keeps
+  // its own record, per source file, of the content the last successful build
+  // of each project compiled (`builtSources`) and of what has been hot-patched
+  // on top of that since (`patchedSources`, valid for one delta epoch). Before
+  // a fast path, every file in the closure of the run's test projects that
+  // differs from that record joins the delta, named by the caller or not.
+
+  // The record describes the warm state, so it lives where that state lives:
+  // on the HotPatcher, which several Runners may share (`impact serve` makes
+  // one per job). Without a patcher there is no fast path to protect and a
+  // record of this Runner's own is enough for selection.
+  private readonly ownSources: import("./hotpatch").HostSources = {
+    built: new Map(),
+    patched: new Map(),
+    patchedEpoch: -1,
+  };
+  private get sources(): import("./hotpatch").HostSources {
+    return this.hot?.sources ?? this.ownSources;
+  }
+  /** Per project (repo-relative csproj): source file -> "mtime:size" its dll on disk was built from. */
+  private get builtSources(): Map<string, Map<string, string>> {
+    return this.sources.built;
+  }
+  /** Files hot-patched this epoch: file -> the "mtime:size" the live hosts now hold. */
+  private get patchedSources(): Map<string, string> {
+    return this.sources.patched;
+  }
+  /** One directory walk per project per sync: selection, the fast path and the build all read it. */
+  private readonly fingerprintMemo = new Map<string, Map<string, string>>();
+
+  private fingerprintsOf(info: ProjectInfo): Map<string, string> {
+    const key = path.resolve(info.csproj).toLowerCase();
+    let fp = this.fingerprintMemo.get(key);
+    if (!fp) {
+      fp = sourceFingerprints(this.repoRoot, info.dir);
+      this.fingerprintMemo.set(key, fp);
+    }
+    return fp;
+  }
+
+  private projectsFeeding(testRels: Iterable<string>): ProjectInfo[] {
+    const roots: ProjectInfo[] = [];
+    for (const rel of testRels) {
+      const info = this.projectInfoFor(rel);
+      if (info) roots.push(info);
+    }
+    return referenceClosure(this.projectGraph(), roots);
+  }
+
+  /**
+   * Record that the dlls on disk for `projects` were built from the sources
+   * as they are fingerprinted now (the walk is memoized per sync, so "now"
+   * is no later than the first look after the shadow was synced). A file
+   * modified at or after that sync may postdate the shadow copy that was
+   * compiled (#16): it is left out, so it reads as changed next time. `keep`
+   * are files whose previous record must stand (the files being saved, when
+   * a previous session's build is adopted around them).
+   */
+  private recordBuiltSources(projects: ProjectInfo[], keep: Set<string> = new Set()): void {
+    for (const info of projects) {
+      const rel = toRepoRelative(this.repoRoot, info.csproj);
+      const previous = this.builtSources.get(rel);
+      const record = new Map<string, string>();
+      for (const [file, fp] of this.fingerprintsOf(info)) {
+        if (keep.has(file)) {
+          const before = previous?.get(file);
+          if (before !== undefined) record.set(file, before);
+          continue;
+        }
+        if (Number(fp.split(":")[0]) >= this.syncedAtMs) continue;
+        record.set(file, fp);
+        this.patchedSources.delete(file); // the build supersedes the patch
+      }
+      this.builtSources.set(rel, record);
+    }
+  }
+
+  /** After a fast-path hit: the live hosts now hold these files as they are on disk. */
+  private recordPatchedSources(files: string[]): void {
+    const epoch = this.hot?.epochId ?? -1;
+    if (this.sources.patchedEpoch !== epoch) this.patchedSources.clear();
+    this.sources.patchedEpoch = epoch;
+    const graph = this.projectGraph();
+    for (const file of files) {
+      const owner = projectForFile(graph, path.join(this.repoRoot, file));
+      const fp = owner ? this.fingerprintsOf(owner).get(file) : undefined;
+      if (fp === undefined || Number(fp.split(":")[0]) >= this.syncedAtMs) this.patchedSources.delete(file);
+      else this.patchedSources.set(file, fp);
+    }
+  }
+
+  /**
+   * Source files in the reference closure of `testRels` whose content on
+   * disk is not what the binaries (and, within the current delta epoch, the
+   * live hosts) were made from: edited, added or deleted since, whether or
+   * not anyone reported them. `unverified` names a closure project this
+   * session has no record for at all — nothing can be said about it.
+   */
+  unaccountedChanges(testRels: Iterable<string>): { files: string[]; unverified?: string } {
+    const patched =
+      this.hot && this.sources.patchedEpoch === this.hot.epochId ? this.patchedSources : new Map<string, string>();
+    const files: string[] = [];
+    let unverified: string | undefined;
+    for (const info of this.projectsFeeding(testRels)) {
+      const built = this.builtSources.get(toRepoRelative(this.repoRoot, info.csproj));
+      if (!built) {
+        unverified ??= info.name;
+        continue;
+      }
+      const now = this.fingerprintsOf(info);
+      for (const [file, fp] of now) if ((patched.get(file) ?? built.get(file)) !== fp) files.push(file);
+      for (const file of built.keys()) if (!now.has(file)) files.push(file);
+    }
+    return { files, unverified };
+  }
+
+  /** Byte-identity of a dependency copy, remembered by both files' size and mtime. */
+  private readonly sameFileMemo = new Map<string, string>();
+
+  private sameFile(a: string, b: string): boolean {
+    let sa: fs.Stats;
+    let sb: fs.Stats;
+    try {
+      sa = fs.statSync(a);
+      sb = fs.statSync(b);
+    } catch {
+      return false;
+    }
+    if (sa.size !== sb.size) return false;
+    const token = `${sa.size}:${sa.mtimeMs}:${sb.mtimeMs}`;
+    const key = `${a}\n${b}`;
+    if (this.sameFileMemo.get(key) === token) return true;
+    let same = false;
+    try {
+      same = fs.readFileSync(a).equals(fs.readFileSync(b));
+    } catch {
+      same = false;
+    }
+    if (same) this.sameFileMemo.set(key, token);
+    else this.sameFileMemo.delete(key);
+    return same;
+  }
+
+  /**
+   * Every test project loads its references from ITS OWN output dir. Check
+   * (and with `repair`, restore) that each such copy of a referenced
+   * project's dll is that project's current build output.
+   *
+   * A minimal build compiles a changed library once and its dependents not
+   * at all, so nothing but this copy brings the new library to a test project
+   * whose own sources did not change — including test projects that were not
+   * part of the run that rebuilt it.
+   *
+   * Returns the test dlls whose output dir held (`stale`) a copy that is not
+   * current; with `repair` those were overwritten, except the ones listed in
+   * `failed` (copy error: the dir still holds an old dependency).
+   */
+  private dependencyCopies(
+    testRels: Iterable<string>,
+    repair: boolean
+  ): { stale: string[]; failed: string[] } {
+    const stale = new Set<string>();
+    const failed = new Set<string>();
+    const graph = this.projectGraph();
+    for (const rel of testRels) {
+      const info = this.projectInfoFor(rel);
+      if (!info) continue;
+      const deps = referenceClosure(graph, [info]).filter((p) => p !== info);
+      if (deps.length === 0) continue;
+      for (const testDll of this.findTestDlls(rel)) {
+        const outDir = path.dirname(testDll);
+        const tfm = path.basename(outDir).toLowerCase();
+        for (const dep of deps) {
+          // One output per target framework; which of them this test project
+          // consumes is msbuild's choice, so a copy equal to ANY of them is current.
+          const outputs = findBuiltDlls(this.shadow!.dir, dep, this.repoRoot);
+          if (outputs.length === 0) continue;
+          const dst = path.join(outDir, path.basename(outputs[0]));
+          if (!fs.existsSync(dst)) continue; // not copied to this output dir at all
+          if (outputs.some((o) => path.resolve(o) === path.resolve(dst) || this.sameFile(o, dst))) continue;
+          stale.add(testDll);
+          if (!repair) continue;
+          const src =
+            outputs.find((o) => path.basename(path.dirname(o)).toLowerCase() === tfm) ??
+            findBuiltDll(this.shadow!.dir, dep, this.repoRoot) ??
+            outputs[0];
+          // The dll first, and nothing after a failure: a copy that cannot be
+          // replaced (src replaced mid-copy; on Windows, dst held open by a
+          // testhost) leaves the old dll with its old pdb, and the caller
+          // treats the output dir as not refreshed. replaceFileCopy never
+          // writes through the existing file (it may be a hard link, or
+          // mapped by a host) and leaves it untouched when it throws.
+          for (const ext of [".dll", ".pdb"]) {
+            const from = src.replace(/\.dll$/i, ext);
+            const to = dst.replace(/\.dll$/i, ext);
+            if (!fs.existsSync(from) || !fs.existsSync(to)) continue;
+            try {
+              replaceFileCopy(from, to);
+            } catch (e) {
+              failed.add(testDll);
+              this.logSink(`dep copy failed for ${path.basename(to)}: ${(e as Error).message}`);
+              break;
+            }
+          }
+        }
+      }
+    }
+    return { stale: [...stale], failed: [...failed] };
+  }
+
   /**
    * Minimal rebuild for the projects feeding `testRels`: build only projects
    * whose own sources changed (dependency-ordered, BuildProjectReferences=false),
-   * then copy their fresh outputs into each involved test project's output dir.
+   * then bring the copies of their outputs in the test projects' output dirs
+   * up to date (see dependencyCopies).
    * Returns false when anything went sideways — caller falls back to full builds.
    */
   private async minimalBuild(testRels: Set<string>, signal?: AbortSignal): Promise<boolean> {
+    await this.recoverAbandonedBuild();
     const graph = this.projectGraph();
     const stampsPath = path.join(cacheDirFor(this.repoRoot), "own-stamps.json");
     let stamps: Record<string, string> = {};
@@ -825,18 +1085,53 @@ export class Runner {
       addWithDeps(info);
     }
 
-    // Changed = own-source stamp differs from the last successful build's.
-    const changed: ProjectInfo[] = [];
+    // A project needs building when its own sources changed since its last
+    // successful build, OR when the API surface of a project it references is
+    // not the one it was last compiled against. The second half is what a
+    // build without BuildProjectReferences otherwise loses: a library gains a
+    // defaulted parameter, only the library is recompiled, and the unchanged
+    // test project still calls the old signature (MissingMethodException: red
+    // on correct code). Which surface each project was compiled against is
+    // recorded per reference, so an aborted or failed run cannot lose it.
+    const refStampsPath = path.join(cacheDirFor(this.repoRoot), "ref-stamps.json");
+    let refStamps: Record<string, Record<string, string>> = {};
+    try {
+      refStamps = JSON.parse(fs.readFileSync(refStampsPath, "utf8"));
+    } catch {
+      /* fresh: every project builds once and records what it saw */
+    }
     const newStamps: Record<string, string> = {};
     for (const info of relevant.values()) {
-      const rel = toRepoRelative(this.repoRoot, info.csproj);
-      const stamp = sourceStamp(info.dir);
-      newStamps[rel] = stamp;
-      if (stamps[rel] !== stamp) changed.push(info);
+      newStamps[toRepoRelative(this.repoRoot, info.csproj)] = sourceStamp(info.dir);
     }
-    if (changed.length === 0) return true;
+    // Read once per project, and again after this run builds it.
+    const surfaces = new Map<string, string>();
+    const referenceSurfaces = (info: ProjectInfo): Record<string, string> => {
+      const seen: Record<string, string> = {};
+      for (const ref of info.references) {
+        const dep = graph.projects.get(path.resolve(ref).toLowerCase());
+        if (!dep) continue;
+        const depRel = toRepoRelative(this.repoRoot, dep.csproj);
+        if (!surfaces.has(depRel)) surfaces.set(depRel, this.apiSurface(dep));
+        seen[depRel] = surfaces.get(depRel)!;
+      }
+      return seen;
+    };
+    const needsBuild = (info: ProjectInfo): boolean => {
+      const rel = toRepoRelative(this.repoRoot, info.csproj);
+      if (stamps[rel] !== newStamps[rel]) return true;
+      const compiledAgainst = refStamps[rel];
+      if (!compiledAgainst) return true;
+      const now = referenceSurfaces(info);
+      return Object.keys(now).some((dep) => compiledAgainst[dep] !== now[dep]);
+    };
+    // Nothing to compile does not mean nothing to do: a library this run's
+    // test projects share may have been rebuilt for some OTHER test project.
+    if (![...relevant.values()].some(needsBuild)) return this.refreshDependencyCopies(testRels, false);
 
-    // Dependency order (referenced before referencing).
+    // Dependency order (referenced before referencing), over the whole
+    // closure: whether a dependent needs building is only known once the
+    // projects it references have been built.
     const order: ProjectInfo[] = [];
     const visiting = new Set<string>();
     const visit = (info: ProjectInfo) => {
@@ -845,11 +1140,11 @@ export class Runner {
       visiting.add(key);
       for (const ref of info.references) {
         const dep = graph.projects.get(path.resolve(ref).toLowerCase());
-        if (dep && changed.includes(dep)) visit(dep);
+        if (dep) visit(dep);
       }
       order.push(info);
     };
-    for (const info of changed) visit(info);
+    for (const info of relevant.values()) visit(info);
 
     const binlogDir = path.join(cacheDirFor(this.repoRoot), "binlogs");
     fs.mkdirSync(binlogDir, { recursive: true });
@@ -860,12 +1155,25 @@ export class Runner {
     } catch {
       /* fresh */
     }
+    // A build in flight is never killed when the run is superseded: it is
+    // allowed to finish, and the abort takes effect before the next project.
+    // Killing the msbuild client does not stop the compile it started — the
+    // MSBuild server and the compiler server carry on — and that orphaned
+    // compile writes its output seconds later, built from the sources as they
+    // were BEFORE the superseding save. An output newer than the edited
+    // source is exactly what msbuild reads as "up to date": the next build
+    // skips the compile and the tests run the previous edit, green. Waiting
+    // costs the superseding save at most the rest of one project's build;
+    // the shadow is not synced again until this returns.
     const built: Array<{ info: ProjectInfo; relKey: string; binlog: string }> = [];
     for (const info of order) {
       if (signal?.aborted) return false;
+      if (!needsBuild(info)) continue;
       const relKey = toRepoRelative(this.repoRoot, info.csproj);
+      const surfacesSeen = referenceSurfaces(info); // what this compile is about to reference
       // The binlog is the hot-patch baseline material for this project.
       const binlog = path.join(binlogDir, info.name + ".binlog");
+      this.markBuildInFlight([relKey]);
       const res = this.msbuildImpl
         ? await this.msbuildImpl(this.shadowPath(info.csproj), binlog)
         : await exec(
@@ -881,9 +1189,15 @@ export class Runner {
               `-bl:${binlog}`,
             ],
             this.shadow!.dir,
-            10 * 60 * 1000,
-            signal
+            10 * 60 * 1000
+            // Deliberately not abortable: see above the loop.
           );
+      // Something else may still have cut it off (the CLI kills its whole
+      // process tree on --timeout and on a signal): an aborted run whose
+      // build did not exit cleanly keeps its in-flight mark, and the next
+      // build starts by cleaning up after it (recoverAbandonedBuild).
+      if (!signal?.aborted || res.code === 0) this.clearBuildInFlight(res.code === 0 ? [relKey] : []);
+      if (signal?.aborted) return false;
       if (res.code !== 0) {
         // The raw compiler output used to be silently discarded here; keep it
         // in the log and turn its errors into editor diagnostics.
@@ -908,6 +1222,8 @@ export class Runner {
       } else {
         delete stamps[relKey];
       }
+      refStamps[relKey] = surfacesSeen;
+      surfaces.delete(relKey);
       built.push({ info, relKey, binlog });
     }
 
@@ -955,37 +1271,228 @@ export class Runner {
     }
     fs.writeFileSync(binlogsPath, JSON.stringify(binlogs));
 
-    // Fan changed dependency outputs into each test project's output dirs
-    // (one per TFM for multi-targeted test projects).
-    for (const rel of testRels) {
-      const testDlls = this.findTestDlls(rel);
-      if (testDlls.length === 0) return false;
-      for (const testDll of testDlls) {
-        const outDir = path.dirname(testDll);
-        for (const info of order) {
-          if (testRels.has(toRepoRelative(this.repoRoot, info.csproj))) continue; // built its own output
-          const depDll = findBuiltDll(this.shadow!.dir, info, this.repoRoot);
-          if (!depDll) continue;
-          for (const ext of [".dll", ".pdb"]) {
-            const src = depDll.replace(/\.dll$/i, ext);
-            const dst = path.join(outDir, path.basename(src));
-            if (fs.existsSync(src) && fs.existsSync(dst)) {
-              try {
-                replaceFileCopy(src, dst);
-              } catch (e) {
-                // src replaced mid-copy, or dst still held by a testhost
-                // (Windows): the run proceeds on dst's existing copy.
-                this.logSink(`dep copy skipped for ${path.basename(dst)}: ${(e as Error).message}`);
-              }
-            }
-          }
-        }
-      }
-    }
+    for (const rel of testRels) if (this.findTestDlls(rel).length === 0) return false;
+    if (!(await this.refreshDependencyCopies(testRels, true))) return false;
 
     fs.mkdirSync(path.dirname(stampsPath), { recursive: true });
     fs.writeFileSync(stampsPath, JSON.stringify(stamps));
+    fs.writeFileSync(refStampsPath, JSON.stringify(refStamps));
     return true;
+  }
+
+  /**
+   * A token for the API surface of a project's current build: the content of
+   * its reference assembly (obj/.../ref/X.dll), which the compiler rewrites
+   * only when something visible to dependents changed — a body edit leaves
+   * it byte-identical. A project that produces none (ProduceReferenceAssembly
+   * off) answers with its implementation dll's size and mtime instead: every
+   * recompile then counts as a surface change, which only costs its
+   * dependents an incremental build.
+   */
+  private apiSurface(info: ProjectInfo): string {
+    const objDir = path.join(this.shadowPath(info.dir), "obj");
+    const name = `${info.assemblyName.toLowerCase()}.dll`;
+    const refs: string[] = [];
+    const walk = (dir: string, depth: number) => {
+      if (depth > 5) return;
+      let entries: fs.Dirent[];
+      try {
+        entries = fs.readdirSync(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const e of entries) {
+        const p = path.join(dir, e.name);
+        if (e.isDirectory()) walk(p, depth + 1);
+        else if (e.name.toLowerCase() === name && path.basename(dir).toLowerCase() === "ref") refs.push(p);
+      }
+    };
+    walk(objDir, 0);
+    const hash = crypto.createHash("sha1");
+    if (refs.length > 0) {
+      for (const f of refs.sort()) {
+        try {
+          hash.update(f).update(fs.readFileSync(f));
+        } catch {
+          hash.update(`${f}:unreadable:${Date.now()}`);
+        }
+      }
+      return `ref:${hash.digest("hex")}`;
+    }
+    const parts = findBuiltDlls(this.shadow!.dir, info, this.repoRoot).map((dll) => {
+      try {
+        const st = fs.statSync(dll);
+        return `${dll}:${st.size}:${st.mtimeMs}`;
+      } catch {
+        return `${dll}:missing`;
+      }
+    });
+    return `impl:${parts.join("|") || "unbuilt"}`;
+  }
+
+  // ---- builds that were cut off ----
+  //
+  // A build this process started and did not see finish — killed with the
+  // CLI's process tree on --timeout or a signal, or orphaned because the
+  // process itself died mid-build — may still be compiling in the MSBuild
+  // and compiler servers, and will write its output late, from sources that
+  // have since changed (see the note in minimalBuild). The projects being
+  // built are written down before each build and crossed off when it is seen
+  // to finish; a mark found at the start of the next build means the outputs
+  // of those projects cannot be trusted to be what msbuild thinks they are.
+
+  private inFlightPath(): string {
+    return path.join(cacheDirFor(this.repoRoot), "inflight-build.json");
+  }
+
+  private buildTimesPath(): string {
+    return path.join(cacheDirFor(this.repoRoot), "build-times.json");
+  }
+
+  /** Longest build seen per project (ms): how long a cut-off build of it can keep running. */
+  private longestBuilds(): Record<string, number> {
+    try {
+      return JSON.parse(fs.readFileSync(this.buildTimesPath(), "utf8"));
+    } catch {
+      return {};
+    }
+  }
+
+  private inFlightSince = 0;
+
+  private markBuildInFlight(rels: string[]): void {
+    this.inFlightSince = Date.now();
+    try {
+      const longest = this.longestBuilds();
+      const expectMs = Math.max(0, ...rels.map((rel) => longest[rel] ?? 0));
+      fs.mkdirSync(path.dirname(this.inFlightPath()), { recursive: true });
+      fs.writeFileSync(
+        this.inFlightPath(),
+        JSON.stringify({ pid: process.pid, at: this.inFlightSince, expectMs, projects: rels })
+      );
+    } catch {
+      /* best effort */
+    }
+  }
+
+  /** The build was seen to finish: cross it off, and remember how long it took. */
+  private clearBuildInFlight(rels: string[] = []): void {
+    try {
+      fs.rmSync(this.inFlightPath(), { force: true });
+      const took = Date.now() - this.inFlightSince;
+      const longest = this.longestBuilds();
+      let grew = false;
+      for (const rel of rels) {
+        if (took > (longest[rel] ?? 0)) {
+          longest[rel] = took;
+          grew = true;
+        }
+      }
+      if (grew) fs.writeFileSync(this.buildTimesPath(), JSON.stringify(longest));
+    } catch {
+      /* ignore */
+    }
+  }
+
+  /**
+   * Clean up after a build that was cut off. Its compile cannot be stopped
+   * from here without shutting down build servers other builds are using,
+   * so it is waited out: it started when the mark was written and does the
+   * work of one build of those projects, so it is given twice the longest
+   * build seen for them (at least 15 s, at most 3 min in total) from that
+   * moment — usually long past by the time the next run comes. Then the
+   * marked projects' intermediate assemblies and build stamps are removed,
+   * so the next build compiles them from the sources as they are now
+   * instead of finding a late output "up to date".
+   */
+  private async recoverAbandonedBuild(): Promise<void> {
+    let marked: string[];
+    let quietAt: number;
+    try {
+      const mark = JSON.parse(fs.readFileSync(this.inFlightPath(), "utf8"));
+      marked = Array.isArray(mark?.projects) ? mark.projects : [];
+      const at = typeof mark?.at === "number" ? mark.at : Date.now();
+      const expectMs = typeof mark?.expectMs === "number" ? mark.expectMs : 0;
+      quietAt = at + Math.min(3 * 60_000, Math.max(15_000, 2 * expectMs) + 5_000);
+    } catch {
+      return; // no mark: the last build was seen to finish
+    }
+    const waitMs = this.msbuildImpl ? 0 : Math.max(0, quietAt - Date.now());
+    this.logSink(
+      `a previous build of ${marked.join(", ") || "this repository"} was cut off — rebuilding it from scratch` +
+        (waitMs > 0 ? ` once it can no longer be running (${Math.ceil(waitMs / 1000)} s)` : "")
+    );
+    if (waitMs > 0) await new Promise((r) => setTimeout(r, waitMs));
+    const stampsPath = path.join(cacheDirFor(this.repoRoot), "own-stamps.json");
+    let stamps: Record<string, string> = {};
+    try {
+      stamps = JSON.parse(fs.readFileSync(stampsPath, "utf8"));
+    } catch {
+      /* none */
+    }
+    for (const rel of marked) {
+      delete stamps[rel];
+      const info = this.projectInfoFor(rel);
+      if (!info) continue;
+      const names = new Set([`${info.assemblyName.toLowerCase()}.dll`, `${info.assemblyName.toLowerCase()}.pdb`]);
+      const walk = (dir: string, depth: number) => {
+        if (depth > 5) return;
+        let entries: fs.Dirent[];
+        try {
+          entries = fs.readdirSync(dir, { withFileTypes: true });
+        } catch {
+          return;
+        }
+        for (const e of entries) {
+          const p = path.join(dir, e.name);
+          if (e.isDirectory()) walk(p, depth + 1);
+          else if (names.has(e.name.toLowerCase())) fs.rmSync(p, { force: true });
+        }
+      };
+      walk(path.join(this.shadowPath(info.dir), "obj"), 0);
+    }
+    try {
+      fs.writeFileSync(stampsPath, JSON.stringify(stamps));
+    } catch {
+      /* the stamps were unreadable anyway */
+    }
+    this.clearBuildInFlight();
+  }
+
+  /**
+   * The copy step of a minimal build. The run's own test projects must end up
+   * with current copies (false otherwise: the caller falls back to full
+   * builds, which copy for themselves or fail visibly). After a real rebuild
+   * (`everyTestProject`) the other test projects sharing the rebuilt library
+   * get it too, and their testhosts — still holding the old one in memory —
+   * are released, so no later run or delta can reach them in that state.
+   */
+  private async refreshDependencyCopies(testRels: Set<string>, everyTestProject: boolean): Promise<boolean> {
+    const names = (dlls: string[]) => dlls.map((d) => path.basename(d, ".dll")).join(", ");
+    const mine = this.dependencyCopies(testRels, true);
+    if (!everyTestProject && mine.stale.length > 0) {
+      this.logSink(`${names(mine.stale)}: a referenced project was rebuilt since the last run here — copies refreshed`);
+    }
+    if (everyTestProject) {
+      const others = testProjects(this.projectGraph())
+        .map((p) => toRepoRelative(this.repoRoot, p.csproj))
+        .filter((rel) => !testRels.has(rel));
+      // Hosts first, copies second: a host holds the old library in memory
+      // and, on Windows, holds its file open — the replace would fail.
+      const behind = this.dependencyCopies(others, false).stale;
+      for (const dll of behind) {
+        if (this.sessions?.available) await this.sessions.release(dll);
+        await this.mtpSessions?.release(dll);
+      }
+      if (behind.length > 0) {
+        const theirs = this.dependencyCopies(others, true);
+        this.logSink(
+          `rebuilt references also copied to ${names(theirs.stale)} (not in this run); their testhosts restart` +
+            (theirs.failed.length > 0 ? ` — NOT refreshed: ${names(theirs.failed)} (repaired or failed when it next runs)` : "")
+        );
+      }
+    }
+    return mine.failed.length === 0;
   }
 
   /**
@@ -1055,11 +1562,40 @@ export class Runner {
       // current, start hosts on it and let this save go out as a delta
       // instead of paying for an msbuild that would reproduce the cache.
       const cold = await this.coldStart(allRels, affected.changedFiles, signal);
+      // A test project whose output dir holds an older copy of a library
+      // than the library's own build (rebuilt for another test project, or
+      // behind the tool's back) would run that copy: its host loaded it, and
+      // no delta changes that. The build path refreshes the copy, which
+      // restarts the host.
+      const staleCopies = cold.blocked ? [] : this.dependencyCopies(allRels, false).stale;
       if (cold.blocked) fastSkip = "cold-testhost";
-      else
-        fastPatched = await this.hotpatch
-          .tryFastPath(affected.changedFiles, this.projectGraph(), binlogs)
-          .catch(() => false);
+      else if (staleCopies.length > 0) {
+        this.logSink(
+          `hotpatch: ${staleCopies.map((d) => path.basename(d, ".dll")).join(", ")} ` +
+            `holds an older copy of a referenced project — using build path`
+        );
+      } else {
+        // The delta must carry every file that differs from what the hosts
+        // hold, not just the ones this save names: a change nobody reported
+        // (see builtSources) would otherwise stay out of the hosts for good
+        // while its tests keep passing on the old code.
+        const pending = this.unaccountedChanges(allRels);
+        const named = new Set(affected.changedFiles);
+        const unnamed = pending.files.filter((f) => !named.has(f));
+        if (pending.unverified) {
+          this.logSink(`hotpatch: no build of ${pending.unverified} seen this session — using build path`);
+        } else {
+          if (unnamed.length > 0) {
+            this.logSink(
+              `hotpatch: ${unnamed.length} file(s) changed without a save reaching this run ` +
+                `(${unnamed.slice(0, 5).join(", ")}${unnamed.length > 5 ? ", …" : ""}) — included`
+            );
+          }
+          const files = [...affected.changedFiles, ...unnamed];
+          fastPatched = await this.hotpatch.tryFastPath(files, this.projectGraph(), binlogs).catch(() => false);
+          if (fastPatched) this.recordPatchedSources(files);
+        }
+      }
       // Hosts started on the strength of that proof must not outlive a save
       // that then needs a build after all (rude edit, compile error): were
       // the build to fail, they would still be running the old code when the
@@ -1122,6 +1658,12 @@ export class Runner {
       ...fallbackRel.map((rel) => ({ rel, filter: undefined })),
     ]);
 
+    // After a hot patch the dlls on disk are OLDER than the code under test:
+    // only the patched hosts hold it. Anything that would run this
+    // invocation in a fresh process (a session that is gone, the dotnet-test
+    // fallback) must not; the whole run is redone on the build path instead.
+    const patchedOnly = fastPatched && (this.hotpatch?.generation ?? 0) > 0;
+    let unpatchedProcess = "";
     const runInvocation = async (inv: { rel: string; filter?: string; classes?: string[] }) => {
       const skips = this.buildFailureSkips(failedBuildRels, inv.rel, inv.classes);
       if (skips) {
@@ -1155,6 +1697,10 @@ export class Runner {
               output: results.map((r) => r.output).join(""),
             };
           }
+        }
+        if (patchedOnly) {
+          unpatchedProcess ||= `${info.name} lost its warm session`;
+          return { ok: true, outcomes: [], output: "" };
         }
         this.logSink(
           `${info.name}: MTP project — no warm session; running its Testing.Platform app per invocation`
@@ -1203,6 +1749,10 @@ export class Runner {
           };
         }
       }
+      if (patchedOnly) {
+        unpatchedProcess ||= `${info?.name ?? inv.rel} lost its warm testhost`;
+        return { ok: true, outcomes: [], output: "" };
+      }
       return this.dotnetTest(
         this.shadowPath(path.join(this.repoRoot, inv.rel)),
         [...(inv.filter ? ["--filter", inv.filter] : []), "--no-build"],
@@ -1227,6 +1777,20 @@ export class Runner {
           }
         })
       );
+    }
+
+    // Same rule for a host the test platform replaced on its own (the old
+    // one crashed or was killed): it registered after the delta went out.
+    if (patchedOnly && !signal?.aborted) {
+      unpatchedProcess ||= this.hotpatch!.unpatchedHost() ?? "";
+      if (unpatchedProcess) {
+        this.logSink(
+          `${unpatchedProcess} after a hot patch — its results would come from the dlls on disk; ` +
+            `rebuilding and running again`
+        );
+        this.hotpatch!.reset(); // ends the epoch and releases every host
+        return this.runAffected({ ...affected, changedFiles: [] }, signal, onPartial);
+      }
     }
 
     const now = Date.now();
@@ -1387,6 +1951,10 @@ export class Runner {
           `${baselines} baseline(s) in ${loadsMs}ms`
       );
     }
+    // Proven: these dlls are the sources on disk, the files being saved
+    // aside — those stay as they were recorded (or unrecorded) and so join
+    // the delta.
+    this.recordBuiltSources(check.projects.map((p) => p.info), new Set(exemptRel));
     return { ok: true, blocked: false, reason: "", startedDlls: started, baselines };
   }
 
@@ -1551,6 +2119,7 @@ export class Runner {
         return { ok: false, reason: signal?.aborted ? "" : "testhost did not start", startedDlls: [], baselineRels };
       }
     }
+    this.recordBuiltSources(check.projects.map((p) => p.info));
     return { ok: true, reason: "", startedDlls: started, baselineRels };
   }
 
@@ -1590,16 +2159,22 @@ export class Runner {
     let ok = true;
     let output = "";
     const failedRels: string[] = [];
+    // Looked at before anything compiles: what this build is about to turn
+    // into dlls (see builtSources).
+    for (const info of this.projectsFeeding(allRels)) this.fingerprintsOf(info);
     if (!(await this.minimalBuild(allRels, signal))) {
       for (const rel of allRels) {
         if (signal?.aborted) break;
+        this.markBuildInFlight(this.relClosure(rel));
         const res = await exec(
           "dotnet",
           ["build", this.shadowPath(path.join(this.repoRoot, rel)), "--nologo", "--verbosity", "quiet"],
           this.shadow!.dir,
-          10 * 60 * 1000,
-          signal
+          10 * 60 * 1000
+          // Not abortable, like the minimal build: a killed build's compile
+          // finishes on its own and passes for an up-to-date output.
         );
+        if (!signal?.aborted || res.code === 0) this.clearBuildInFlight();
         if (res.code !== 0 && !signal?.aborted) {
           ok = false;
           failedRels.push(rel);
@@ -1623,6 +2198,12 @@ export class Runner {
           /* ignore */
         }
       }
+    }
+    if (!signal?.aborted) {
+      // A test project that built, built its whole closure; one that failed
+      // says nothing about the projects it shares with the others.
+      const failed = new Set(failedRels);
+      this.recordBuiltSources(this.projectsFeeding([...allRels].filter((rel) => !failed.has(rel))));
     }
     return { ok, output, failedRels };
   }

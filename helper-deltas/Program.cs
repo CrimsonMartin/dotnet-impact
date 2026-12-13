@@ -740,7 +740,14 @@ sealed class EncSolution
                 var project = merged.GetProject(projectId)!;
                 merged = merged
                     .WithProjectOutputFilePath(projectId, lp.Dll)
-                    .WithProjectCompilationOutputInfo(projectId, project.CompilationOutputInfo.WithAssemblyPath(lp.Dll));
+                    .WithProjectCompilationOutputInfo(projectId, project.CompilationOutputInfo.WithAssemblyPath(lp.Dll))
+                    // SolutionReader names the project after its /out file
+                    // ("Lib.dll"). As a ProjectReference (below) that name
+                    // becomes the assembly identity dependents compile
+                    // against, and a delta for a dependent then carries an
+                    // AssemblyRef to "Lib.dll" — which no host can resolve
+                    // (FileNotFoundException in the patched method).
+                    .WithProjectAssemblyName(projectId, lp.AssemblyName);
 
                 // Checksummed texts (see Load) replace the reader's raw ones.
                 foreach (var docu in merged.GetProject(projectId)!.Documents)

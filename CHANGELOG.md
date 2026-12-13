@@ -60,9 +60,12 @@
   text output now lists failing tests with file:line and is a single line on
   success. Progress goes to stderr.
 - CLI: `--timeout <s>` aborts a run, kills its build/test processes and
-  reports not verified. `--wait-lock <s>` sets how long to wait for another
-  impact process. SIGINT/SIGTERM kill the child processes and release the
-  shadow lock.
+  reports not verified; the command ends within 45 s of the timeout. A build
+  cut off this way is redone from scratch by the next run (see the
+  superseded-build fix below). A run handed to `impact serve` is cancelled
+  there, where a build in flight finishes its current project first.
+  `--wait-lock <s>` sets how long to wait for another impact process.
+  SIGINT/SIGTERM kill the child processes and release the shadow lock.
 - CLI: `impact doctor` shows why a run was not verified: map, base
   detection, lock holder, dotnet and session support. `IMPACT_DOTNET` sets
   the dotnet path.
@@ -98,6 +101,61 @@
 - Impact's own copy of rebuilt dependency outputs into test output folders
   replaces the destination file instead of writing into it, so it can never
   write through a hard link.
+- Fix (stale green): a library rebuilt for one test project was copied only
+  into the output dirs of the test projects in that run. Another test project
+  sharing the library kept its older copy, and a later run of that project
+  alone (an explicit run from the tree, or a save that selected only it)
+  built nothing and ran the old library. Every run now checks that each test
+  project it is about to run holds the current build of every project it
+  references, a rebuilt library is copied to all test projects that share it,
+  and their testhosts restart.
+- Fix (stale green): a hot patch carried only the files the save named. A
+  file that had changed on disk without reaching a run (its save's run was
+  superseded by an explicit run, an external change with the watcher off or
+  ignored) stayed out of the warm testhosts while tests kept passing on the
+  old code. Impact now keeps its own record of what the binaries and the
+  live hosts were made from; every file that differs joins the delta (or
+  forces a build), and its tests are selected with the next save that runs
+  tests of the same projects. A save run
+  pushed aside by an explicit or coverage run is run afterwards instead of
+  being dropped.
+- Fix (stale green): with one testhost dead (killed, crashed) and others
+  alive, a save was hot-patched into the survivors and the dead project's
+  tests ran through `dotnet test --no-build`, on the dll from before the
+  edit. A hot-patched run that would execute anywhere but in a patched host
+  is now rebuilt and run again.
+- Fix (stale green): a build superseded mid-compile (a newer save, a save
+  preempting the startup warm-up) was killed, but the compile it had started
+  finished on its own in the MSBuild/compiler server and wrote its assembly
+  seconds later, from the sources as they were before the newer save. The
+  next build found that output newer than the edited source, skipped the
+  compile, and the tests ran the previous edit. A build in flight is now
+  allowed to finish; the newer save waits for it (at most the rest of one
+  project's build) instead of racing it. A build that is cut off anyway
+  (the CLI's `--timeout` or a signal kills its process tree; the window
+  closes mid-build) is marked, and the next build first waits until it can
+  no longer be running (twice the longest build seen for those projects,
+  at least 15 s and at most 3 min, counted from when it started) and then
+  compiles those projects from scratch.
+- Fix: an API change in a library that existing callers still compile
+  against but no longer bind to (a public method gains a defaulted
+  parameter) rebuilt only the library; the unchanged test projects failed
+  with `MissingMethodException`, or, hot-patched, with "Attempted to invoke
+  a deleted method implementation". A changed default value or constant
+  stayed inlined in the callers at its old value. A project is now rebuilt
+  when the API surface of a project it references (its reference assembly)
+  is not the one it was last compiled against, and a library whose public
+  signature changed is hot-patched only together with a dependent's code,
+  never on its own.
+- Fix: a build of one part of the solution reset the hot-patch state while
+  testhosts outside that build still held earlier patches; the next patch for
+  them was computed against a baseline they were not running
+  (`BadImageFormatException` in the patched method, and a fix that stayed
+  red). Ending a patch epoch now releases the testhosts that held its
+  patches.
+- Fix: a hot-patched edit in a test file failed with `FileNotFoundException:
+  Could not load file or assembly 'X.dll'` when the library it calls was
+  loaded in the same delta session.
 
 ## 0.5.0
 
