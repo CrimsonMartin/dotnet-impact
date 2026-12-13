@@ -4,7 +4,7 @@ import type { BuildDiagnostic } from "./buildDiagnostics";
 import { cliChangeSet } from "./changeset";
 import { locateClasses, locateMethod, stripNesting } from "./locate";
 import { waitForShadowLock } from "./lock";
-import type { DiagnosticsEvent, RunResult, Runner } from "./runner";
+import type { AffectedSet, DiagnosticsEvent, RunResult, Runner } from "./runner";
 import { failureLocation, TestOutcome } from "./trx";
 import { cacheDirFor, git, locateDotnet, toRepoRelative } from "./util";
 
@@ -374,24 +374,41 @@ function fastPathOf(log: string | undefined): RunReport["fastPath"] {
  * Run the tests affected by a change set and return the report. Never
  * throws: unexpected errors come back as not-verified/internal-error.
  */
-export async function executeRun(runner: Runner, opts: ExecuteRunOptions = {}): Promise<RunReport> {
+export async function executeRun(runner: Runner, opts: ExecuteRunOptions = {}, plan?: RunPlan): Promise<RunReport> {
   const t0 = Date.now();
   const finish = (r: RunReport): RunReport => {
     r.summary.durationMs = Date.now() - t0;
     return orderedReport(r);
   };
   try {
-    return finish(await executeRunInner(runner, opts));
+    return finish(await executeRunInner(runner, opts, plan));
   } catch (e) {
     return finish(notVerified("internal-error", e instanceof Error ? e.message : String(e)));
   }
 }
 
-async function executeRunInner(runner: Runner, opts: ExecuteRunOptions): Promise<RunReport> {
+/**
+ * The part of a run decided without the shadow: selection, the map, and the
+ * preconditions. Either the final report (nothing affected, no map, no
+ * dotnet, no commits, base diff failed, aborted) or the affected set that
+ * needs the shadow lock, a build and tests.
+ */
+export type RunPlan =
+  | { kind: "decided"; report: RunReport }
+  | { kind: "needs-shadow"; affected: AffectedSet; base: Partial<RunReport> };
+
+/**
+ * Plan a run without touching the shadow (no lock, no build). Passing the
+ * plan to executeRun continues from it, so nothing is selected twice.
+ * `impact run --daemon` plans first and starts a daemon only for a plan
+ * that needs the shadow: a daemon can serve nothing else.
+ */
+export async function planRun(runner: Runner, opts: ExecuteRunOptions = {}): Promise<RunPlan> {
+  const decided = (report: RunReport): RunPlan => ({ kind: "decided", report });
   const repoRoot = runner.repoRoot;
   const progress = opts.onProgress ?? (() => undefined);
   const signal = opts.signal;
-  if (signal?.aborted) return notVerified(abortCode(signal), abortDetail(abortCode(signal)));
+  if (signal?.aborted) return decided(notVerified(abortCode(signal), abortDetail(abortCode(signal))));
 
   // --- selection (no lock, no shadow) ---
   let changed: string[];
@@ -406,17 +423,19 @@ async function executeRunInner(runner: Runner, opts: ExecuteRunOptions): Promise
     }
   } else {
     const sel = await cliChangeSet(repoRoot, { base: opts.base, staged: opts.staged });
-    if (sel.error) return notVerified("base-diff-failed", sel.error, { changedFiles: sel.files });
+    if (sel.error) return decided(notVerified("base-diff-failed", sel.error, { changedFiles: sel.files }));
     changed = sel.files;
   }
   if (changed.length === 0) {
-    return { ...emptyReport(), status: "nothing-affected", detail: "no changes detected" };
+    return decided({ ...emptyReport(), status: "nothing-affected", detail: "no changes detected" });
   }
 
   if (runner.map.classCount === 0) {
-    return notVerified("no-map", "no impact map yet: run `impact build-map` first", {
-      changedFiles: changed.map((f) => f.split(path.sep).join("/")),
-    });
+    return decided(
+      notVerified("no-map", "no impact map yet: run `impact build-map` first", {
+        changedFiles: changed.map((f) => f.split(path.sep).join("/")),
+      })
+    );
   }
   const affected = runner.computeAffected(changed);
   const base: Partial<RunReport> = {
@@ -425,22 +444,38 @@ async function executeRunInner(runner: Runner, opts: ExecuteRunOptions): Promise
     changedFiles: affected.changedFiles,
   };
   if (affected.classes.length === 0 && affected.fallbackProjects.length === 0) {
-    return { ...emptyReport(), ...base, status: "nothing-affected", detail: "no tests affected by this change" };
+    return decided({ ...emptyReport(), ...base, status: "nothing-affected", detail: "no tests affected by this change" });
   }
 
   // --- preconditions for actually running ---
   if (!locateDotnet()) {
-    return notVerified(
-      "dotnet-missing",
-      "the dotnet executable was not found (PATH, DOTNET_ROOT, ~/.dotnet, system locations); " +
-        "install the .NET SDK or set IMPACT_DOTNET to its path",
-      base
+    return decided(
+      notVerified(
+        "dotnet-missing",
+        "the dotnet executable was not found (PATH, DOTNET_ROOT, ~/.dotnet, system locations); " +
+          "install the .NET SDK or set IMPACT_DOTNET to its path",
+        base
+      )
     );
   }
   const head = await git(repoRoot, ["rev-parse", "--verify", "--quiet", "HEAD"]);
   if (head.code !== 0) {
-    return notVerified("no-commits", "the repository has no commits yet; impact runs tests against HEAD + your changes", base);
+    return decided(
+      notVerified("no-commits", "the repository has no commits yet; impact runs tests against HEAD + your changes", base)
+    );
   }
+
+  return { kind: "needs-shadow", affected, base };
+}
+
+async function executeRunInner(runner: Runner, opts: ExecuteRunOptions, given?: RunPlan): Promise<RunReport> {
+  const repoRoot = runner.repoRoot;
+  const progress = opts.onProgress ?? (() => undefined);
+  const signal = opts.signal;
+  const plan = given ?? (await planRun(runner, opts));
+  if (plan.kind === "decided") return plan.report;
+  if (signal?.aborted) return notVerified(abortCode(signal), abortDetail(abortCode(signal)), plan.base);
+  const { affected, base } = plan;
 
   // --- shadow lock ---
   let release: (() => void) | null = () => undefined;

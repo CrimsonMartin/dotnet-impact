@@ -95,9 +95,18 @@ function scaffold(): string {
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-test("a build superseded mid-compile cannot make the next build skip the newer edit", { timeout: 900_000 }, async () => {
+test("a build superseded mid-compile cannot make the next build skip the newer edit", { timeout: 900_000 }, () =>
+  supersededBuild(false));
+
+// The CLI ends a run on --timeout (or a signal) by killing its whole process
+// tree, the build included. The build is then not waited for; it is marked
+// as cut off, and the next build cleans up after it before compiling.
+test("a build killed mid-compile is redone from scratch by the next build", { timeout: 900_000 }, () =>
+  supersededBuild(true));
+
+async function supersededBuild(killed: boolean): Promise<void> {
   const dotnet = dotnetOrNull();
-  if (!dotnet) return; // no SDK on this machine: nothing to test against
+  if (!dotnet || (killed && process.platform === "win32")) return; // no SDK; the kill uses pkill
 
   const root = scaffold();
   const calc = path.join(root, CALC_REL);
@@ -143,6 +152,13 @@ test("a build superseded mid-compile cannot make the next build skip the newer e
     for (let i = 0; i < 600 && !(fs.existsSync(binlog) && fs.statSync(binlog).mtimeMs !== before); i++) await sleep(50);
     await sleep(1200);
     abort.abort();
+    if (killed) {
+      try {
+        execFileSync("pkill", ["-KILL", "-f", path.join(shadow.dir, "src", "Lib", "Lib.csproj")]);
+      } catch {
+        /* nothing matched: the build was past its client already */
+      }
+    }
     const superseded = await saveA;
     assert.equal(superseded.cancelled, true);
     log(`>> save A superseded; its run returned after ${Date.now() - tA}ms`);
@@ -173,4 +189,4 @@ test("a build superseded mid-compile cannot make the next build skip the newer e
     fs.rmSync(root, { recursive: true, force: true });
     fs.rmSync(cacheDirFor(root), { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }
-});
+}

@@ -200,6 +200,16 @@
           "minimum": 0,
           "description": "Size budget for all caches together, in GB. When exceeded, the least recently used repositories lose their rebuildable parts first; the repository you have open and any used within the last 7 days are never touched. 0 disables."
         },
+        "dotnetImpact.cache.seedFromSiblings": {
+          "type": "boolean",
+          "default": true,
+          "description": "When a checkout is opened for the first time (a new git worktree, a second clone's worktree), start from the cache of another checkout of the same repository: impact map rows that are provably valid here (others widened until the next map build), learned bindings, test lists of unchanged projects. Stamps, digests and hot-patch baselines are never shared. Environment override: IMPACT_SEED=0."
+        },
+        "dotnetImpact.cache.seedBuildOutputs": {
+          "type": "boolean",
+          "default": true,
+          "description": "With seedFromSiblings: also copy the sibling shadow's reusable build outputs (NuGet assets in test output folders, code generator outputs) into the new shadow, keeping MSBuild's up-to-date checks valid. Compiled first-party assemblies and anything holding the sibling's absolute path are never copied, so every project still compiles once. Environment override: IMPACT_SEED_BUILD=0."
+        },
         "dotnetImpact.maxParallelCoverageRuns": {
           "type": "number",
           "default": 0,
@@ -214,7 +224,8 @@
     "test": "npm run compile && node scripts/run-tests.mjs",
     "bench:smoke": "npm run compile && node bench/smoke.mjs",
     "clean:test-caches": "node scripts/clean-test-caches.mjs",
-    "vscode:prepublish": "npm run compile"
+    "vscode:prepublish": "npm run compile",
+    "build:npm": "npm run compile && node scripts/build-npm.mjs"
   },
   "dependencies": {
     "fast-xml-parser": "^5.12.0"

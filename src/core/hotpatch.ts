@@ -6,6 +6,7 @@ import * as path from "path";
 import type { BuildDiagnostic } from "./buildDiagnostics";
 import { ProjectGraph, projectForFile } from "./projects";
 import type { DiagnosticsEvent } from "./runner";
+import { ensureSharedHelper } from "./sharedHelpers";
 import { cacheDirFor, exec, resolveDotnet, toRepoRelative } from "./util";
 
 /**
@@ -580,9 +581,6 @@ export class HotPatcher {
     name: string,
     extraSrcDirs: string[] = []
   ): Promise<string | undefined> {
-    const bin = path.join(cacheDirFor(this.repoRoot), `${name.toLowerCase()}-bin`);
-    const dll = path.join(bin, `${name}.dll`);
-    const stamp = path.join(bin, ".source-stamp");
     const src = [srcDir, ...extraSrcDirs]
       .flatMap((dir) => {
         try {
@@ -596,26 +594,10 @@ export class HotPatcher {
         }
       })
       .join("\n");
-    const want = hash(src);
-    try {
-      if (fs.existsSync(dll) && fs.readFileSync(stamp, "utf8") === want) return dll;
-    } catch {
-      /* rebuild */
-    }
-    this.log(`building ${name} helper (one-time)…`);
     const csproj = fs.readdirSync(srcDir).find((f) => f.endsWith(".csproj"))!;
-    const res = await exec(
-      "dotnet",
-      ["build", path.join(srcDir, csproj), "-c", "Release", "-o", bin, "--nologo", "-v", "quiet"],
-      srcDir,
-      5 * 60 * 1000
-    );
-    if (res.code !== 0 || !fs.existsSync(dll)) {
-      this.log(`${name} helper build failed: ${(res.stderr || res.stdout).slice(0, 300)}`);
-      return undefined;
-    }
-    fs.writeFileSync(stamp, want);
-    return dll;
+    // One content-addressed build shared by every repo cache (sharedHelpers.ts).
+    const built = await ensureSharedHelper({ name, csproj: path.join(srcDir, csproj), source: src, log: this.log });
+    return built?.dll;
   }
 
   private async ensureStarted(): Promise<boolean> {
@@ -994,10 +976,4 @@ export interface DeltaReply {
     endLine?: number;
     endCol?: number;
   }>;
-}
-
-function hash(s: string): string {
-  let h = 0;
-  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0;
-  return String(h);
 }

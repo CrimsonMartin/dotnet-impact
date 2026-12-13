@@ -26,7 +26,7 @@
  */
 import * as fs from "fs";
 import * as path from "path";
-import { drainShadowLockHandovers } from "../lock";
+import { ForeignShadowWatch } from "../lock";
 import { sourceFingerprints } from "../projects";
 import { AffectedSet, RunResult, Runner, TestOutcome } from "../runner";
 import { cacheDirFor, git } from "../util";
@@ -34,8 +34,6 @@ import { cacheDirFor, git } from "../util";
 const BUILD_BOOKKEEPING = ["own-stamps.json", "binlogs.json", "build-stamp.json", "baseline-dlls.json"];
 
 interface Baseline {
-  /** Stamp of the daemon's latest shadow-lock acquisition. */
-  stamp: string | null;
   artifacts: string;
   head: string;
   digest: Map<string, string>;
@@ -70,13 +68,14 @@ export class Coherence {
   private last: Baseline | null = null;
   foreignResets = 0;
   lastForeignReason = "";
-  /** Stamp of this process's newest shadow-lock acquisition seen so far. */
-  private latestOwn: string | null = null;
+  private readonly watch: ForeignShadowWatch;
 
   constructor(
     private readonly repoRoot: string,
     private readonly log: (m: string) => void
-  ) {}
+  ) {
+    this.watch = new ForeignShadowWatch(repoRoot);
+  }
 
   /** Has warm state worth protecting (diagnostics/tests). */
   get tracking(): boolean {
@@ -151,12 +150,8 @@ export class Coherence {
           this.drop(runner, cancelled ? "run cancelled" : "run did not complete", false);
           return;
         }
-        // Acquisitions after prepare() within this request were all ours.
-        this.drain();
-        const stamp = this.latestOwn;
         if (ranAffected || this.last === null) {
           this.last = {
-            stamp,
             artifacts: buildArtifactsFingerprint(this.repoRoot),
             head: headAtPrepare,
             digest: ranAffected ? digest : this.last?.digest ?? digest,
@@ -164,8 +159,8 @@ export class Coherence {
         } else {
           // Synced the overlay but ran nothing: hosts unchanged, so the
           // previous digest stays the baseline (files synced now will still
-          // be sent with the next delta). Only the lock chain moves on.
-          this.last = { ...this.last, stamp, head: headAtPrepare };
+          // be sent with the next delta).
+          this.last = { ...this.last, head: headAtPrepare };
         }
         if (!ranAffected && this.last && !this.hasWarmState(runner)) this.last = null;
       },
@@ -176,26 +171,12 @@ export class Coherence {
     return Boolean(runner.hotpatch?.hasLiveHosts());
   }
 
-  private drain(): { list: { previous: string | null; own: string }[]; truncated: boolean } {
-    const h = drainShadowLockHandovers(this.repoRoot);
-    if (h.list.length) this.latestOwn = h.list[h.list.length - 1].own;
-    return h;
-  }
-
   private checkForeign(runner: Runner, head: string): void {
-    const handovers = this.drain();
+    // Always consumed, so a hand-over seen while nothing was warm is not
+    // held against the next warm state.
+    const foreign = this.watch.check();
     if (!this.last) return; // nothing warm to protect
-    let expected = this.last.stamp;
-    let reason = "";
-    if (handovers.truncated) reason = "shadow lock hand-over chain truncated";
-    else
-      for (const h of handovers.list) {
-        if (h.previous !== expected) {
-          reason = `another process (${(h.previous ?? "unknown").split(":")[0]}) held the shadow lock since the last run`;
-          break;
-        }
-        expected = h.own;
-      }
+    let reason = foreign ?? "";
     if (!reason && buildArtifactsFingerprint(this.repoRoot) !== this.last.artifacts)
       reason = "shadow build outputs changed since the last run (another impact process built)";
     if (!reason && head !== this.last.head) reason = `HEAD moved (${this.last.head.slice(0, 8)} -> ${head.slice(0, 8)})`;

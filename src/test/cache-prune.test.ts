@@ -584,7 +584,9 @@ test("impact cache status|prune|clear", async () => {
 
   const real = await run(["cache", "prune"], live);
   assert.match(real.out, new RegExp(`removed cache ${goneName} \\(orphaned`));
-  assert.match(real.out, /cache: freed .* \(1 orphaned, 1 unused in this repo\)/); // fillCache's dead coverage copy
+  // fillCache's dead coverage copy and its per-repo helper build (superseded by the shared one)
+  assert.match(real.out, /cache: freed .* \(1 orphaned, 2 unused in this repo\)/);
+  assert.match(real.out, /removed helper-bin \(per-repo helper build superseded by the shared one\)/);
   assert.ok(!fs.existsSync(cacheDirFor(gone)));
   assert.ok(fs.existsSync(path.join(cacheDirFor(live), "shadow")), "current repo untouched");
 

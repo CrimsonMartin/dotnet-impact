@@ -307,6 +307,11 @@ export class LearnedBindings {
 
   constructor(private readonly repoRoot: string) {
     this.file = path.join(cacheDirFor(repoRoot), "learned-bindings.json");
+    this.reload();
+  }
+
+  /** Re-read the store from disk (after a seed wrote it). */
+  reload(): void {
     try {
       const loaded = JSON.parse(fs.readFileSync(this.file, "utf8"));
       if (loaded?.version === 1 && loaded.bindings && typeof loaded.bindings === "object")

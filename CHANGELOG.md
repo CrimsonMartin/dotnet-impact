@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+- `impact run --daemon` / `IMPACT_DAEMON=1` no longer start a daemon for a
+  run that cannot use one (no impact map, nothing affected, no dotnet, no
+  commits); such runs finish in-process and leave nothing idling.
+- The extension drops its warm testhosts and hot-patch state before a test
+  run when another process (`impact serve`, a CLI run, `build-map`) held
+  the shadow worktree since its previous run, so that run builds instead of
+  patching hosts that may be running replaced dlls.
+- `impact doctor` reports the repository's `impact serve` daemon (pid,
+  uptime, runs served, resident memory; `daemon` in `--format json`).
+- The CLI is published to npm as `dotnet-impact` (`npm install -g
+  dotnet-impact` puts `impact` and `dotnet-impact` on PATH; `npx
+  dotnet-impact` works without installing), so agents, hooks and CI no
+  longer need the extension or a checkout. The release workflow publishes
+  it on version tags when an npm token or trusted publishing is configured.
+- `impact init` sets a repository up for hooks and agents: `--git-hook
+  pre-commit|pre-push`, `--lint-staged`, `--pre-commit-config`,
+  `--claude-code` (a PostToolUse hook in `.claude/settings.json` plus a
+  `CLAUDE.md` section), `--agents-md` and `--ci github`. It merges into
+  existing files, is safe to re-run, shows a diff for every change and
+  leaves files it cannot merge alone unless given `--force`; `--dry-run`
+  writes nothing.
+- `impact hook claude-code`: the Claude Code hook itself. It runs the tests
+  affected by each edited C# or project file and reports failures and build
+  errors back to the agent next to the edit. It uses the `impact serve`
+  daemon by default (started on the first edit, about 0.9 GB resident until
+  it idles out); `--no-daemon`, or `impact init --claude-code --no-daemon`,
+  opts out.
+- New guides: `docs/agents.md` and `docs/hooks.md`; `docs/ci.md` installs
+  the CLI from npm.
+- The VSIX no longer ships the benchmarks and docs (1.83 MB → 629 KB).
 - `impact serve`: a per-repo daemon that keeps the extension's warm
   machinery (vstest/MTP test sessions, the hot-patch delta service) alive
   between CLI calls. While it runs, `impact run` hands the run to it and
@@ -30,9 +60,12 @@
   text output now lists failing tests with file:line and is a single line on
   success. Progress goes to stderr.
 - CLI: `--timeout <s>` aborts a run, kills its build/test processes and
-  reports not verified. `--wait-lock <s>` sets how long to wait for another
-  impact process. SIGINT/SIGTERM kill the child processes and release the
-  shadow lock.
+  reports not verified; the command ends within 45 s of the timeout. A build
+  cut off this way is redone from scratch by the next run (see the
+  superseded-build fix below). A run handed to `impact serve` is cancelled
+  there, where a build in flight finishes its current project first.
+  `--wait-lock <s>` sets how long to wait for another impact process.
+  SIGINT/SIGTERM kill the child processes and release the shadow lock.
 - CLI: `impact doctor` shows why a run was not verified: map, base
   detection, lock holder, dotnet and session support. `IMPACT_DOTNET` sets
   the dotnet path.
@@ -44,6 +77,30 @@
 - The README's claim that the CLI default uses only the dirty tree was wrong:
   it uses the branch's committed changes since the auto-detected base plus
   the dirty tree. The CLI reference moved to `docs/cli.md`.
+- A new checkout of a repository Impact already knows (a `git worktree`, as
+  AI coding agents create one per task) no longer starts cold. Its cache is
+  seeded from another checkout of the same repository: impact map rows that
+  are provably valid for the new tree (rows reading a file that differs are
+  widened to an over-approximation until the next map build), learned
+  bindings, test lists of projects whose code is identical, and the
+  reusable part of the shadow build outputs (NuGet assets, code generator
+  outputs; never compiled first-party assemblies, never anything that
+  embeds the other checkout's paths). Stamps, digests and hot-patch
+  baselines are never shared. One output line says what was seeded. Turn it
+  off with `dotnetImpact.cache.seedFromSiblings` /
+  `dotnetImpact.cache.seedBuildOutputs` or `IMPACT_SEED=0` /
+  `IMPACT_SEED_BUILD=0`. See docs/worktrees.md.
+- The four helper programs are built once per helper version and shared by
+  all repositories (`<cache root>/helpers/`), instead of once per repository
+  cache. Concurrent first builds are serialized; a build is published by an
+  atomic rename and never rewritten.
+- The cache of a deleted checkout of the same repository (an agent's
+  removed worktree) is removed, shadow worktree registration included, the
+  next time a checkout of that repository opens, not at the next daily
+  prune.
+- Impact's own copy of rebuilt dependency outputs into test output folders
+  replaces the destination file instead of writing into it, so it can never
+  write through a hard link.
 - Fix (stale green): a library rebuilt for one test project was copied only
   into the output dirs of the test projects in that run. Another test project
   sharing the library kept its older copy, and a later run of that project
@@ -74,7 +131,12 @@
   next build found that output newer than the edited source, skipped the
   compile, and the tests ran the previous edit. A build in flight is now
   allowed to finish; the newer save waits for it (at most the rest of one
-  project's build) instead of racing it.
+  project's build) instead of racing it. A build that is cut off anyway
+  (the CLI's `--timeout` or a signal kills its process tree; the window
+  closes mid-build) is marked, and the next build first waits until it can
+  no longer be running (twice the longest build seen for those projects,
+  at least 15 s and at most 3 min, counted from when it started) and then
+  compiles those projects from scratch.
 - Fix: an API change in a library that existing callers still compile
   against but no longer bind to (a public method gains a defaulted
   parameter) rebuilt only the library; the unchanged test projects failed

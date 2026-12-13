@@ -193,7 +193,19 @@ aborted: the build or test process tree is killed (descendants first, so
 testhosts and MSBuild nodes don't survive as orphans), the shadow lock is
 released, and the run reports `not-verified`/`timeout`. A git checkout in the
 shadow is allowed to finish, so the shadow is never left half-written. A run
-that ignores the abort still ends at most 45 s later. Set the timeout a little
+that ignores the abort still ends at most 45 s later, so the command always
+ends within `--timeout` + 45 s.
+
+Killing a build does not stop the compile it started (it finishes in the
+build servers and writes its output late), so a build that was cut off is
+never trusted: the next run in that repository first waits until that
+compile can no longer be running (twice the longest build seen for the
+projects involved, at least 15 s and at most 3 min, counted from when the
+cut-off build started; usually already past) and then compiles those
+projects from scratch. When the run was handed to `impact serve`, the
+timeout cancels it in the daemon, which does not kill a build in flight:
+the project being built finishes, and the projects after it are not
+started. Set the timeout a little
 below your hook runner's own limit, so the report gets out before the hook is
 killed.
 
@@ -250,6 +262,7 @@ lock:        held by pid 81234 for 40s
 shadow:      /home/me/.impact/app-1a2b3c4d5e6f/shadow
 dotnet:      dotnet (SDK 10.0.403)
 sessions:    supported by the SDK's vstest (editor only; CLI runs use dotnet test)
+daemon:      running, pid 90112, up 12 min, 37 run(s) served, 896 MB in 7 process(es)
 ```
 
 `--format json` gives the same information as one object: `schema`,
@@ -258,7 +271,10 @@ sessions:    supported by the SDK's vstest (editor only; CLI runs use dotnet tes
 `projects {total, test}`, `base {ref, source, mergeBase}`,
 `lock {held, pid, ageSeconds, stale}`, `shadow {present, path}`,
 `dotnet {path, version, error?}` and
-`sessions {vstestConsole, supportsSessions, usedByCli}`. It exits 0 even
+`sessions {vstestConsole, supportsSessions, usedByCli}` and
+`daemon {state, pid, build, uptimeSeconds, idleSeconds, idleMinutes, runs,
+memoryBytes, processes}` (`state`: `none`, `running`, `mismatch` for a daemon
+of another Impact build, `unresponsive`; see [serve.md](serve.md)). It exits 0 even
 outside a git repository.
 
 ## Environment

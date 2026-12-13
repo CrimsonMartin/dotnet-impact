@@ -2,6 +2,7 @@ import * as fs from "fs";
 import * as path from "path";
 import { detectBase } from "./changeset";
 import { lockInfo } from "./lock";
+import { daemonStatus } from "./serve/client";
 import { ImpactMap } from "./map";
 import { buildProjectGraph, testProjects } from "./projects";
 import { cacheDirFor, exec, git, locateDotnet } from "./util";
@@ -26,6 +27,21 @@ export interface DoctorReport {
   shadow: { present: boolean; path: string | null };
   dotnet: { path: string | null; version: string | null; error?: string };
   sessions: { vstestConsole: string | null; supportsSessions: boolean | null; usedByCli: false };
+  /** `impact serve` for this repo (what `impact serve --status` shows). */
+  daemon: DoctorDaemon;
+}
+
+export interface DoctorDaemon {
+  /** none | running | mismatch (another Impact build; runs bypass it) | unresponsive */
+  state: "none" | "running" | "mismatch" | "unresponsive";
+  pid: number | null;
+  build: string | null;
+  uptimeSeconds: number | null;
+  idleSeconds: number | null;
+  idleMinutes: number | null;
+  runs: number | null;
+  memoryBytes: number | null;
+  processes: number | null;
 }
 
 export async function collectDoctor(repoRoot: string | undefined, cwd: string): Promise<DoctorReport> {
@@ -41,6 +57,17 @@ export async function collectDoctor(repoRoot: string | undefined, cwd: string): 
     shadow: { present: false, path: null },
     dotnet: { path: null, version: null },
     sessions: { vstestConsole: null, supportsSessions: null, usedByCli: false },
+    daemon: {
+      state: "none",
+      pid: null,
+      build: null,
+      uptimeSeconds: null,
+      idleSeconds: null,
+      idleMinutes: null,
+      runs: null,
+      memoryBytes: null,
+      processes: null,
+    },
   };
   if (!repoRoot) report.repoError = "not inside a git repository";
 
@@ -58,6 +85,8 @@ export async function collectDoctor(repoRoot: string | undefined, cwd: string): 
       detached: branch.code !== 0 && commit.code === 0,
       shallow: shallow.stdout.trim() === "true",
     };
+
+    report.daemon = await collectDaemon(repoRoot);
 
     const mapFile = path.join(cache, "impact-map.json");
     const map = new ImpactMap(repoRoot);
@@ -142,6 +171,48 @@ function age(seconds: number | null): string {
   return `${Math.round(seconds / 86400)} days old`;
 }
 
+async function collectDaemon(repoRoot: string): Promise<DoctorDaemon> {
+  const d: DoctorDaemon = {
+    state: "none",
+    pid: null,
+    build: null,
+    uptimeSeconds: null,
+    idleSeconds: null,
+    idleMinutes: null,
+    runs: null,
+    memoryBytes: null,
+    processes: null,
+  };
+  try {
+    const s = await daemonStatus(repoRoot);
+    d.state = s.state;
+    d.pid = s.status?.pid ?? s.info?.pid ?? null;
+    d.build = s.status?.build ?? s.info?.build ?? null;
+    if (s.status) {
+      d.uptimeSeconds = Math.round((Date.now() - Date.parse(s.status.startedAt)) / 1000);
+      d.idleSeconds = Math.round(s.status.idleMs / 1000);
+      d.idleMinutes = s.status.idleMinutes;
+      d.runs = s.status.runs;
+      d.memoryBytes = s.status.memory.totalBytes;
+      d.processes = s.status.memory.processes.length;
+    }
+  } catch {
+    /* diagnostics only */
+  }
+  return d;
+}
+
+function renderDaemon(d: DoctorDaemon): string {
+  if (d.state === "none") return "not running (`impact serve --detach`, or `impact run --daemon`)";
+  if (d.state === "unresponsive") return `pid ${d.pid} holds this repository but does not answer; \`impact serve --stop\``;
+  const up = d.uptimeSeconds === null ? "?" : d.uptimeSeconds < 120 ? `${d.uptimeSeconds}s` : `${Math.round(d.uptimeSeconds / 60)} min`;
+  const mem = d.memoryBytes === null ? "" : `, ${Math.round(d.memoryBytes / (1024 * 1024))} MB in ${d.processes} process(es)`;
+  return (
+    `running, pid ${d.pid}, up ${up}, ${d.runs} run(s) served${mem}` +
+    (d.state === "mismatch" ? ` — another Impact build (${d.build}); runs bypass it and the next one stops it` : "")
+  );
+}
+
 export function renderDoctor(r: DoctorReport): string {
   const lines: string[] = [];
   const row = (k: string, v: string) => lines.push(`${(k + ":").padEnd(12)} ${v}`);
@@ -196,5 +267,6 @@ export function renderDoctor(r: DoctorReport): string {
         ? "supported by the SDK's vstest (editor only; CLI runs use dotnet test)"
         : "not in this SDK's vstest; the editor fetches vstest 18.9 from NuGet (CLI runs use dotnet test)"
   );
+  if (r.repoRoot) row("daemon", renderDaemon(r.daemon));
   return `${lines.join("\n")}\n`;
 }

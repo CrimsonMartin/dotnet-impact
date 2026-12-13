@@ -39,7 +39,7 @@ import { LearnedBindings, learnedSelection, selectLearningTargets } from "./bind
 import { collectCsFiles, parseRegistrations, resolveSeeds } from "./registrations";
 import { findBuiltDll, findBuiltDlls, StaticMapper } from "./staticmap";
 import { parseTrx, TestOutcome } from "./trx";
-import { cacheDirFor, classFilter, exec, git, parseStatusZ, toRepoRelative } from "./util";
+import { cacheDirFor, classFilter, exec, git, parseStatusZ, replaceFileCopy, toRepoRelative } from "./util";
 import type { SessionRunner } from "./vstestSession";
 import {
   recentRuns,
@@ -51,6 +51,7 @@ import {
   WarmStartResult,
 } from "./warm";
 import { ensureShadow, Shadow, syncOverlay } from "./worktree";
+import { SeedReport, seedDisabledByEnv, seedFromSibling, sweepOrphanSiblings } from "./siblings";
 
 export { parseTrx } from "./trx";
 export type { TestOutcome } from "./trx";
@@ -102,6 +103,18 @@ export class Runner {
    * default.
    */
   learnedBindingsEnabled = true;
+  /**
+   * Seed a brand-new cache from another checkout of the same repository
+   * (siblings.ts). The extension mirrors dotnetImpact.cache.seedFromSiblings;
+   * IMPACT_SEED=0 turns it off everywhere.
+   */
+  seedFromSiblings = true;
+  /** Also seed shadow build outputs (dotnetImpact.cache.seedBuildOutputs; IMPACT_SEED_BUILD=0). */
+  seedBuildOutputs = true;
+  /** What seeding did for this cache in this process, if it ran. */
+  lastSeed: SeedReport | undefined;
+  private orphanSweepStarted = false;
+  private seedRestorePending = false;
   private shadow: Shadow | null = null;
   private graph: ProjectGraph | null = null;
   private settingsFile: string | undefined;
@@ -195,18 +208,63 @@ export class Runner {
   }
 
   async prepare(): Promise<Shadow> {
-    this.shadow = await ensureShadow(this.repoRoot);
+    const seed = this.seedFromSiblings && !seedDisabledByEnv();
+    this.shadow = await ensureShadow(this.repoRoot, seed ? { onCreated: (dir, head) => this.seedNewShadow(dir, head) } : {});
+    if (!this.orphanSweepStarted) {
+      // After seeding (an orphan can be the best seed), once per process:
+      // caches of deleted checkouts of this repository go now, not at the
+      // next daily prune.
+      this.orphanSweepStarted = true;
+      await sweepOrphanSiblings(this.repoRoot, { log: (m) => this.logSink(m) }).catch(() => undefined);
+    }
     // Captured BEFORE the sync reads git status: everything modified before
     // this instant is guaranteed to be in the shadow afterwards.
     this.syncedAtMs = Date.now();
     this.fingerprintMemo.clear();
     await syncOverlay(this.shadow);
+    if (this.seedRestorePending) {
+      // A seeded shadow may reach its first minimal build (no restore of its
+      // own) without the startup solution build a cold one gets: restore it
+      // once, after the overlay, for this location (restore outputs are
+      // never seeded: they embed absolute paths).
+      this.seedRestorePending = false;
+      await this.restoreShadow();
+    }
     this.graph = buildProjectGraph(this.repoRoot);
     // Instrument only first-party assemblies (derived from the graph, not config).
     const names = [...this.graph.projects.values()].map((p) => p.assemblyName);
     this.settingsFile = path.join(this.shadow.dir, ".impact-runsettings.xml");
     fs.writeFileSync(this.settingsFile, buildRunsettings(names));
     return this.shadow;
+  }
+
+  /** ensureShadow's hook for a freshly created shadow: seed from a sibling checkout's cache. */
+  private async seedNewShadow(dir: string, head: string): Promise<void> {
+    try {
+      const report = await seedFromSibling(this.repoRoot, dir, head, {
+        buildOutputs: this.seedBuildOutputs,
+        log: (m) => this.logSink(m),
+      });
+      if (!report) return;
+      this.lastSeed = report;
+      this.seedRestorePending = true;
+      this.map.reload();
+      this.bindings.reload();
+      this.logSink(report.summary);
+    } catch (e) {
+      this.logSink(`seed: skipped (${e instanceof Error ? e.message : String(e)})`);
+    }
+  }
+
+  /** `dotnet restore` of the shadow's solution (best-effort; a later build restores anyway). */
+  private async restoreShadow(): Promise<void> {
+    const sln = fs
+      .readdirSync(this.repoRoot)
+      .find((f) => f.toLowerCase().endsWith(".sln") || f.toLowerCase().endsWith(".slnx"));
+    if (!sln || !this.shadow) return;
+    const t0 = Date.now();
+    const res = await exec("dotnet", ["restore", path.join(this.shadow.dir, sln), "--nologo", "--verbosity", "quiet"], this.shadow.dir);
+    this.logSink(`seed: restored ${sln} in ${Date.now() - t0} ms${res.code === 0 ? "" : " (failed; the first build restores)"}`);
   }
 
   /**
@@ -966,16 +1024,22 @@ export class Runner {
             outputs.find((o) => path.basename(path.dirname(o)).toLowerCase() === tfm) ??
             findBuiltDll(this.shadow!.dir, dep, this.repoRoot) ??
             outputs[0];
-          for (const ext of [".pdb", ".dll"]) {
+          // The dll first, and nothing after a failure: a copy that cannot be
+          // replaced (src replaced mid-copy; on Windows, dst held open by a
+          // testhost) leaves the old dll with its old pdb, and the caller
+          // treats the output dir as not refreshed. replaceFileCopy never
+          // writes through the existing file (it may be a hard link, or
+          // mapped by a host) and leaves it untouched when it throws.
+          for (const ext of [".dll", ".pdb"]) {
             const from = src.replace(/\.dll$/i, ext);
             const to = dst.replace(/\.dll$/i, ext);
             if (!fs.existsSync(from) || !fs.existsSync(to)) continue;
             try {
-              fs.copyFileSync(from, to);
+              replaceFileCopy(from, to);
             } catch (e) {
-              // src replaced mid-copy, or dst still held by a testhost (Windows).
               failed.add(testDll);
               this.logSink(`dep copy failed for ${path.basename(to)}: ${(e as Error).message}`);
+              break;
             }
           }
         }
@@ -992,6 +1056,7 @@ export class Runner {
    * Returns false when anything went sideways — caller falls back to full builds.
    */
   private async minimalBuild(testRels: Set<string>, signal?: AbortSignal): Promise<boolean> {
+    await this.recoverAbandonedBuild();
     const graph = this.projectGraph();
     const stampsPath = path.join(cacheDirFor(this.repoRoot), "own-stamps.json");
     let stamps: Record<string, string> = {};
@@ -1108,6 +1173,7 @@ export class Runner {
       const surfacesSeen = referenceSurfaces(info); // what this compile is about to reference
       // The binlog is the hot-patch baseline material for this project.
       const binlog = path.join(binlogDir, info.name + ".binlog");
+      this.markBuildInFlight([relKey]);
       const res = this.msbuildImpl
         ? await this.msbuildImpl(this.shadowPath(info.csproj), binlog)
         : await exec(
@@ -1126,6 +1192,11 @@ export class Runner {
             10 * 60 * 1000
             // Deliberately not abortable: see above the loop.
           );
+      // Something else may still have cut it off (the CLI kills its whole
+      // process tree on --timeout and on a signal): an aborted run whose
+      // build did not exit cleanly keeps its in-flight mark, and the next
+      // build starts by cleaning up after it (recoverAbandonedBuild).
+      if (!signal?.aborted || res.code === 0) this.clearBuildInFlight(res.code === 0 ? [relKey] : []);
       if (signal?.aborted) return false;
       if (res.code !== 0) {
         // The raw compiler output used to be silently discarded here; keep it
@@ -1259,6 +1330,135 @@ export class Runner {
     return `impl:${parts.join("|") || "unbuilt"}`;
   }
 
+  // ---- builds that were cut off ----
+  //
+  // A build this process started and did not see finish — killed with the
+  // CLI's process tree on --timeout or a signal, or orphaned because the
+  // process itself died mid-build — may still be compiling in the MSBuild
+  // and compiler servers, and will write its output late, from sources that
+  // have since changed (see the note in minimalBuild). The projects being
+  // built are written down before each build and crossed off when it is seen
+  // to finish; a mark found at the start of the next build means the outputs
+  // of those projects cannot be trusted to be what msbuild thinks they are.
+
+  private inFlightPath(): string {
+    return path.join(cacheDirFor(this.repoRoot), "inflight-build.json");
+  }
+
+  private buildTimesPath(): string {
+    return path.join(cacheDirFor(this.repoRoot), "build-times.json");
+  }
+
+  /** Longest build seen per project (ms): how long a cut-off build of it can keep running. */
+  private longestBuilds(): Record<string, number> {
+    try {
+      return JSON.parse(fs.readFileSync(this.buildTimesPath(), "utf8"));
+    } catch {
+      return {};
+    }
+  }
+
+  private inFlightSince = 0;
+
+  private markBuildInFlight(rels: string[]): void {
+    this.inFlightSince = Date.now();
+    try {
+      const longest = this.longestBuilds();
+      const expectMs = Math.max(0, ...rels.map((rel) => longest[rel] ?? 0));
+      fs.mkdirSync(path.dirname(this.inFlightPath()), { recursive: true });
+      fs.writeFileSync(
+        this.inFlightPath(),
+        JSON.stringify({ pid: process.pid, at: this.inFlightSince, expectMs, projects: rels })
+      );
+    } catch {
+      /* best effort */
+    }
+  }
+
+  /** The build was seen to finish: cross it off, and remember how long it took. */
+  private clearBuildInFlight(rels: string[] = []): void {
+    try {
+      fs.rmSync(this.inFlightPath(), { force: true });
+      const took = Date.now() - this.inFlightSince;
+      const longest = this.longestBuilds();
+      let grew = false;
+      for (const rel of rels) {
+        if (took > (longest[rel] ?? 0)) {
+          longest[rel] = took;
+          grew = true;
+        }
+      }
+      if (grew) fs.writeFileSync(this.buildTimesPath(), JSON.stringify(longest));
+    } catch {
+      /* ignore */
+    }
+  }
+
+  /**
+   * Clean up after a build that was cut off. Its compile cannot be stopped
+   * from here without shutting down build servers other builds are using,
+   * so it is waited out: it started when the mark was written and does the
+   * work of one build of those projects, so it is given twice the longest
+   * build seen for them (at least 15 s, at most 3 min in total) from that
+   * moment — usually long past by the time the next run comes. Then the
+   * marked projects' intermediate assemblies and build stamps are removed,
+   * so the next build compiles them from the sources as they are now
+   * instead of finding a late output "up to date".
+   */
+  private async recoverAbandonedBuild(): Promise<void> {
+    let marked: string[];
+    let quietAt: number;
+    try {
+      const mark = JSON.parse(fs.readFileSync(this.inFlightPath(), "utf8"));
+      marked = Array.isArray(mark?.projects) ? mark.projects : [];
+      const at = typeof mark?.at === "number" ? mark.at : Date.now();
+      const expectMs = typeof mark?.expectMs === "number" ? mark.expectMs : 0;
+      quietAt = at + Math.min(3 * 60_000, Math.max(15_000, 2 * expectMs) + 5_000);
+    } catch {
+      return; // no mark: the last build was seen to finish
+    }
+    const waitMs = this.msbuildImpl ? 0 : Math.max(0, quietAt - Date.now());
+    this.logSink(
+      `a previous build of ${marked.join(", ") || "this repository"} was cut off — rebuilding it from scratch` +
+        (waitMs > 0 ? ` once it can no longer be running (${Math.ceil(waitMs / 1000)} s)` : "")
+    );
+    if (waitMs > 0) await new Promise((r) => setTimeout(r, waitMs));
+    const stampsPath = path.join(cacheDirFor(this.repoRoot), "own-stamps.json");
+    let stamps: Record<string, string> = {};
+    try {
+      stamps = JSON.parse(fs.readFileSync(stampsPath, "utf8"));
+    } catch {
+      /* none */
+    }
+    for (const rel of marked) {
+      delete stamps[rel];
+      const info = this.projectInfoFor(rel);
+      if (!info) continue;
+      const names = new Set([`${info.assemblyName.toLowerCase()}.dll`, `${info.assemblyName.toLowerCase()}.pdb`]);
+      const walk = (dir: string, depth: number) => {
+        if (depth > 5) return;
+        let entries: fs.Dirent[];
+        try {
+          entries = fs.readdirSync(dir, { withFileTypes: true });
+        } catch {
+          return;
+        }
+        for (const e of entries) {
+          const p = path.join(dir, e.name);
+          if (e.isDirectory()) walk(p, depth + 1);
+          else if (names.has(e.name.toLowerCase())) fs.rmSync(p, { force: true });
+        }
+      };
+      walk(path.join(this.shadowPath(info.dir), "obj"), 0);
+    }
+    try {
+      fs.writeFileSync(stampsPath, JSON.stringify(stamps));
+    } catch {
+      /* the stamps were unreadable anyway */
+    }
+    this.clearBuildInFlight();
+  }
+
   /**
    * The copy step of a minimal build. The run's own test projects must end up
    * with current copies (false otherwise: the caller falls back to full
@@ -1277,13 +1477,19 @@ export class Runner {
       const others = testProjects(this.projectGraph())
         .map((p) => toRepoRelative(this.repoRoot, p.csproj))
         .filter((rel) => !testRels.has(rel));
-      const theirs = this.dependencyCopies(others, true);
-      if (theirs.stale.length > 0) {
-        this.logSink(`rebuilt references also copied to ${names(theirs.stale)} (not in this run); their testhosts restart`);
-      }
-      for (const dll of theirs.stale) {
+      // Hosts first, copies second: a host holds the old library in memory
+      // and, on Windows, holds its file open — the replace would fail.
+      const behind = this.dependencyCopies(others, false).stale;
+      for (const dll of behind) {
         if (this.sessions?.available) await this.sessions.release(dll);
         await this.mtpSessions?.release(dll);
+      }
+      if (behind.length > 0) {
+        const theirs = this.dependencyCopies(others, true);
+        this.logSink(
+          `rebuilt references also copied to ${names(theirs.stale)} (not in this run); their testhosts restart` +
+            (theirs.failed.length > 0 ? ` — NOT refreshed: ${names(theirs.failed)} (repaired or failed when it next runs)` : "")
+        );
       }
     }
     return mine.failed.length === 0;
@@ -1959,6 +2165,7 @@ export class Runner {
     if (!(await this.minimalBuild(allRels, signal))) {
       for (const rel of allRels) {
         if (signal?.aborted) break;
+        this.markBuildInFlight(this.relClosure(rel));
         const res = await exec(
           "dotnet",
           ["build", this.shadowPath(path.join(this.repoRoot, rel)), "--nologo", "--verbosity", "quiet"],
@@ -1967,6 +2174,7 @@ export class Runner {
           // Not abortable, like the minimal build: a killed build's compile
           // finishes on its own and passes for an up-to-date output.
         );
+        if (!signal?.aborted || res.code === 0) this.clearBuildInFlight();
         if (res.code !== 0 && !signal?.aborted) {
           ok = false;
           failedRels.push(rel);
@@ -2556,6 +2764,9 @@ export class Runner {
     if (!cancelled) {
       const removed = this.map.prune(alive, liveProjects);
       if (removed.length > 0) opts.onPhase?.(`pruned ${removed.length} stale map entries`);
+      // A seeded row the static pass produced nothing for stays widened (an
+      // over-approximation) but stops asking for map builds.
+      this.map.settleSeeded();
     }
     this.map.save();
     this.staticMapCurrent = true; // map now reflects this shadow state
@@ -2653,6 +2864,9 @@ export class Runner {
         if (!this.map.has(cls) && !this.map.has(outermostClass(cls))) out.add(cls);
       }
     }
+    // Rows seeded from another checkout that are not provably valid here
+    // (siblings.ts) are widened stand-ins: they ask for a map build too.
+    for (const cls of this.map.seededClasses()) out.add(cls);
     return [...out].sort();
   }
 

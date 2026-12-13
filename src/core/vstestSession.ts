@@ -2,7 +2,8 @@ import { ChildProcess, spawn } from "child_process";
 import * as fs from "fs";
 import * as path from "path";
 import { TestOutcome } from "./runner";
-import { cacheDirFor, exec, ExecResult, resolveDotnet } from "./util";
+import { ensureSharedHelper } from "./sharedHelpers";
+import { exec, resolveDotnet } from "./util";
 
 interface HelperTest {
   fqn: string;
@@ -99,9 +100,8 @@ export class SessionRunner {
     return !this.broken;
   }
 
-  private helperBinDir(): string {
-    return path.join(cacheDirFor(this.repoRoot), "helper-bin");
-  }
+  /** Published helper build directory once buildHelper has found or built one. */
+  private helperDir: string | undefined;
 
   private async findVstestConsole(): Promise<string | undefined> {
     const res = await exec("dotnet", ["--list-sdks"], this.repoRoot);
@@ -121,9 +121,10 @@ export class SessionRunner {
   }
 
   /** The session-capable vstest.console a `bundleVstest` helper build recorded, if it is still on disk. */
-  private bundledVstest(): string | undefined {
+  private bundledVstest(dir = this.helperDir): string | undefined {
+    if (!dir) return undefined;
     try {
-      const p = fs.readFileSync(path.join(this.helperBinDir(), "vstest-console-path.txt"), "utf8").trim();
+      const p = fs.readFileSync(path.join(dir, "vstest-console-path.txt"), "utf8").trim();
       return p && fs.existsSync(p) && vstestSupportsSessions(p) ? p : undefined;
     } catch {
       return undefined;
@@ -131,42 +132,23 @@ export class SessionRunner {
   }
 
   private async buildHelper(bundleVstest = false): Promise<string | undefined> {
-    const bin = this.helperBinDir();
-    const dll = path.join(bin, "ImpactRunner.dll");
-    const stamp = path.join(bin, ".source-stamp");
     const src =
       fs.readFileSync(path.join(this.helperSrcDir, "Program.cs"), "utf8") +
       fs.readFileSync(path.join(this.helperSrcDir, "ImpactRunner.csproj"), "utf8");
-    try {
-      const current = fs.existsSync(dll) && fs.readFileSync(stamp, "utf8") === hash(src);
-      if (current && (!bundleVstest || this.bundledVstest())) return dll;
-    } catch {
-      /* rebuild */
-    }
-    this.log("building persistent test runner helper (one-time)…");
-    const res: ExecResult = await exec(
-      "dotnet",
-      [
-        "build",
-        path.join(this.helperSrcDir, "ImpactRunner.csproj"),
-        "-c",
-        "Release",
-        "-o",
-        bin,
-        "--nologo",
-        "-v",
-        "quiet",
-        ...(bundleVstest ? ["-p:ImpactBundleVstest=true"] : []),
-      ],
-      this.helperSrcDir,
-      5 * 60 * 1000
-    );
-    if (res.code !== 0 || !fs.existsSync(dll)) {
-      this.log(`helper build failed: ${(res.stderr || res.stdout).slice(0, 500)}`);
-      return undefined;
-    }
-    fs.writeFileSync(stamp, hash(src));
-    return dll;
+    // One content-addressed build shared by every repo cache (sharedHelpers.ts);
+    // the vstest-bundling variant is a separate build with its own key.
+    const built = await ensureSharedHelper({
+      name: "ImpactRunner",
+      csproj: path.join(this.helperSrcDir, "ImpactRunner.csproj"),
+      source: src,
+      extraArgs: bundleVstest ? ["-p:ImpactBundleVstest=true"] : [],
+      variant: bundleVstest ? "bundle" : undefined,
+      isUsable: bundleVstest ? (dir) => !!this.bundledVstest(dir) : undefined,
+      log: (m) => this.log(m.startsWith("building") ? "building persistent test runner helper (one-time, shared by all repos)…" : m),
+    });
+    if (!built) return undefined;
+    this.helperDir = built.dir;
+    return built.dll;
   }
 
   /** Start (or confirm) the helper. Returns false if unavailable. */
@@ -504,11 +486,4 @@ function compareVersions(a: string, b: string): number {
     if ((pa[i] ?? 0) !== (pb[i] ?? 0)) return (pa[i] ?? 0) - (pb[i] ?? 0);
   }
   return 0;
-}
-
-function hash(s: string): string {
-  // Content stamp for rebuild detection; not security-sensitive.
-  let h = 0;
-  for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0;
-  return String(h);
 }
