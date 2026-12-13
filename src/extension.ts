@@ -65,7 +65,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   const applyReuse = () => {
     runner!.reusePreviousBuild = vscode.workspace
       .getConfiguration("dotnetImpact")
-      .get<boolean>("reusePreviousBuild", true);
+      .get<boolean>("reusePreviousBuild", false);
   };
   applyReuse();
   const applyDotnetPath = () =>

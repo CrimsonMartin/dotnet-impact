@@ -52,8 +52,11 @@ const editReplace = get("--replace", "x + %N");
 // Opt-in startup warm-up (dotnetImpact.warmStart): off unless asked for.
 const warmStart = argv.includes("--warm-start");
 const warmMaxHosts = Number(get("--warm-max-hosts", "4"));
+// Think time between the two saves (0 = back to back, the worst case for
+// anything the first save leaves running in the background).
+const pauseMs = Number(get("--pause", "0"));
 if (!root) {
-  console.error("usage: node bench/startup.mjs --root <fixtureDir> [--ext <repoDir>] [--label L] [--runs N] [--no-saves] [--warm-start] [--trace] [--edit-file rel --edit-regex re --replace text] [--out file]");
+  console.error("usage: node bench/startup.mjs --root <fixtureDir> [--ext <repoDir>] [--label L] [--runs N] [--no-saves] [--warm-start] [--reuse] [--pause ms] [--trace] [--edit-file rel --edit-regex re --replace text] [--out file]");
   process.exit(2);
 }
 
@@ -196,6 +199,8 @@ for (let n = 1; n <= runs; n++) {
     hot = new HotPatcher(root, path.join(ext, "helper-deltas"), path.join(ext, "helper-hotpatch"), log);
     rec.hot_init = (await timed(() => hot.prepareRunsettings())).ms;
     runner.hotpatch = hot;
+    // dotnetImpact.reusePreviousBuild: hot-patch the first save instead of building.
+    if (argv.includes("--reuse")) runner.reusePreviousBuild = true;
     runner.sessions = new SessionRunner(root, path.join(ext, "helper"), log, hot.runsettingsFile);
 
     rec.tree_cache = (await timed(() => buildTree(runner, cachedDiscovery(root)))).ms;
@@ -251,6 +256,7 @@ for (let n = 1; n <= runs; n++) {
       rec.save_1_timing = s1.timing;
       rec.save_1_ok = s1.ok;
       rec.save_1_trace = s1.trace;
+      if (pauseMs > 0) await new Promise((r) => setTimeout(r, pauseMs));
       const s2 = await save();
       rec.save_2 = s2.ms;
       rec.save_2_timing = s2.timing;

@@ -955,6 +955,10 @@ export class Runner {
       }
       this.saveLastFailures();
       recordRecentRuns(this.repoRoot, allRels);
+      // A build just loaded fresh baselines into a service that has yet to
+      // emit anything: let it warm up now, after the results are in, rather
+      // than inside the next save.
+      if (!fastPatched && !fastSkip) void this.hotpatch?.prime();
     }
 
     return {
@@ -1023,7 +1027,7 @@ export class Runner {
     }
     if (roots.length === 0) return { ok: true, blocked: false, reason: "", startedDlls: [], baselines: 0 };
     if (unbuilt) return miss(`${unbuilt} is not built`);
-    if (!this.reusePreviousBuild) return miss("");
+    if (!live && !this.reusePreviousBuild) return miss("");
     if (live && hot.generation > 0) {
       return miss(`${roots[0].name} has no testhost and deltas are already committed`);
     }
@@ -1098,10 +1102,16 @@ export class Runner {
   }
 
   /**
-   * Reuse the previous session's build on the first save when it is provably
-   * current (dotnetImpact.reusePreviousBuild). Off = every cold save builds.
+   * With NO testhost alive (first save after a reopen or an idle release),
+   * hot-patch that save onto the previous session's build when it is provably
+   * current, instead of building (dotnetImpact.reusePreviousBuild). Off by
+   * default: measured, the build is the faster way through that one save —
+   * a fresh delta service compiles the edited project from cold, in process,
+   * where msbuild has a warm compiler server — and the reuse only pays off
+   * from the second save on. Hosts missing while others are alive are a
+   * different matter and are always handled (see coldStart).
    */
-  reusePreviousBuild = true;
+  reusePreviousBuild = false;
 
   /**
    * Opt-in startup warm-up (dotnetImpact.warmStart): bring up testhosts and
@@ -1163,6 +1173,9 @@ export class Runner {
       } else if (r.reason) result.skipped.push({ project: name, reason: r.reason });
     }
     result.baselines = seenBaselines.size;
+    // The first delta of a fresh service pays for the session start and the
+    // projects' compilations; with hosts up, pay that here too.
+    if (result.hosts > 0 && !opts.signal?.aborted) await this.hotpatch.prime();
     return finish();
   }
 

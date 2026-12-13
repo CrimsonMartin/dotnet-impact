@@ -37,6 +37,8 @@
 //      rude-edit diagnostics are deliberately excluded — rude edits are valid
 //      C#, the build path succeeds and would immediately clear the squiggly.
 //   -> {"id":3,"cmd":"reset"}   drop all state (after a real rebuild)
+//   -> {"id":4,"cmd":"prime","caps":[...]}   start the session and compile the loaded
+//      projects now, so the first delta is as quick as the ones after it
 //
 // Baselines chain across generations inside the EnC session. Loading a
 // project REBUILDS the merged solution and RESTARTS the session, which
@@ -78,6 +80,20 @@ while ((line = Console.ReadLine()) != null)
                 solution.Reset();
                 Emit(new { id, type = "done", ok = true });
                 break;
+            case "prime":
+            {
+                // Pay the first emit's fixed costs (EnC session start, the
+                // loaded projects' compilations) ahead of the first save.
+                if (root.TryGetProperty("caps", out var pcEl) && pcEl.ValueKind == JsonValueKind.Array)
+                    solution.CapsForDeferredStart(pcEl.EnumerateArray()
+                        .Select(c => c.GetString())
+                        .Where(c => !string.IsNullOrWhiteSpace(c))
+                        .Select(c => c!)
+                        .ToImmutableArray());
+                var (primed, why) = solution.Prime();
+                Emit(new { id, type = "done", ok = primed, reason = why });
+                break;
+            }
             case "snapshot":
             {
                 // Freeze a binlog into a complog RIGHT AFTER a build: complogs
@@ -364,6 +380,7 @@ sealed class EncSolution
         // complog tree's string WITH its encoding + checksum algorithm.
         var texts = new Dictionary<string, SourceText>(StringComparer.OrdinalIgnoreCase);
         HashSet<Guid>? referenceMvids = null;
+        HashSet<string>? defines = null;
         using (var callReader = CompilerCallReaderUtil.Create(complogPath, BasicAnalyzerKind.OnDisk))
         {
             var data = callReader
@@ -382,7 +399,14 @@ sealed class EncSolution
                         text.Encoding ?? tree.Encoding ?? new UTF8Encoding(encoderShouldEmitUTF8Identifier: false),
                         text.ChecksumAlgorithm);
                 }
-                if (verifyExempt != null) referenceMvids = ReferenceMvids(data.Compilation);
+                if (verifyExempt != null)
+                {
+                    referenceMvids = ReferenceMvids(data.Compilation);
+                    defines = new HashSet<string>(
+                        data.Compilation.SyntaxTrees.FirstOrDefault()?.Options.PreprocessorSymbolNames
+                            ?? Enumerable.Empty<string>(),
+                        StringComparer.Ordinal);
+                }
             }
         }
 
@@ -414,7 +438,7 @@ sealed class EncSolution
             // have been compiled against the references the complog holds.
             // With the pdb's document hashes (above) that pins every input
             // of a deterministic build, i.e. the dll IS this baseline's.
-            var foreign = ForeignBuild(dll, referenceMvids);
+            var foreign = ForeignBuild(dll, referenceMvids, defines);
             if (foreign != null)
             {
                 reader.Dispose();
@@ -470,7 +494,48 @@ sealed class EncSolution
     /// <summary>Capability set for a session that deferred loads have not started yet.</summary>
     public void CapsForDeferredStart(ImmutableArray<string> caps)
     {
-        if (_service == null && !_committed && caps.Length > 0) _caps = caps;
+        if (_committed || caps.Length == 0 || caps.SequenceEqual(_caps)) return;
+        _caps = caps;
+        // A session primed before the hosts existed assumed the default set:
+        // nothing is committed yet, so restart it with what they really report.
+        if (_service != null) TearDownSession();
+    }
+
+    /// <summary>
+    /// Start the session and build every loaded project's compilation — the
+    /// fixed costs the first delta would otherwise pay (seconds on a real
+    /// solution, against ~100 ms per delta afterwards). Emits nothing and
+    /// commits nothing: the session is exactly what the first delta would
+    /// have started lazily.
+    /// </summary>
+    public (bool Ok, string Reason) Prime()
+    {
+        if (_committed || _projects.Count == 0) return (true, "");
+        if (_service == null)
+        {
+            var (ok, reason) = RebuildSession();
+            if (!ok) return (false, reason);
+        }
+        if (_service == null || _current == null) return (true, "");
+        try
+        {
+            foreach (var project in _current.Projects)
+            {
+                var compilation = project.GetCompilationAsync().GetAwaiter().GetResult();
+                compilation?.GetDeclarationDiagnostics();
+            }
+            // An unchanged solution: walks the engine's own path with nothing to emit.
+            _service.GetUpdatesAsync(
+                _current,
+                ImmutableDictionary<ProjectId, ImpactHotReloadService.RunningProjectInfo>.Empty,
+                CancellationToken.None).GetAwaiter().GetResult();
+            Discard();
+            return (true, "");
+        }
+        catch (Exception e)
+        {
+            return (false, $"prime failed: {e.Message}");
+        }
     }
 
     public async Task<(List<AssemblyUpdate>? Updates, string Reason, List<DiagInfo>? Diagnostics)> DeltaAsync(
@@ -813,19 +878,23 @@ sealed class EncSolution
     /// <summary>Portable-pdb custom debug information: the compilation's metadata references.</summary>
     private static readonly Guid MetadataReferenceInfoKind = new("7E4D4708-096E-4C5C-AEDA-CB10BA6A740D");
 
+    /// <summary>Portable-pdb custom debug information: the compilation's options.</summary>
+    private static readonly Guid CompilationOptionsKind = new("B5FEEC05-8CD0-4A83-96DA-466284BB4BD8");
+
     /// <summary>
     /// Why the dll cannot be the output of the complog's compilation, or null
     /// when it provably is one: the pdb next to it is the dll's own (debug
     /// directory id) and records exactly the reference set the complog holds
-    /// (by module version id — a reference whose API changed has a new one).
+    /// (by module version id — a reference whose API changed has a new one)
+    /// and the same preprocessor symbols.
     /// Anything unreadable or absent is a refusal: this check exists to
     /// PROVE, and the build path is always there.
     /// </summary>
-    private static string? ForeignBuild(string dll, HashSet<Guid>? complogReferences)
+    private static string? ForeignBuild(string dll, HashSet<Guid>? complogReferences, HashSet<string>? complogDefines)
     {
         try
         {
-            if (complogReferences == null) return "the baseline's references are unreadable";
+            if (complogReferences == null || complogDefines == null) return "the baseline's references are unreadable";
             var pdbPath = Path.ChangeExtension(dll, ".pdb");
             if (!File.Exists(pdbPath)) return $"{Path.GetFileName(dll)} has no pdb";
             using var pdbStream = File.OpenRead(pdbPath);
@@ -866,6 +935,23 @@ sealed class EncSolution
             if (!found) return $"{Path.GetFileName(pdbPath)} records no compilation references";
             if (!recorded.SetEquals(complogReferences))
                 return $"{Path.GetFileName(dll)} was compiled against different references than its baseline";
+
+            // Same sources and references under different #defines are a
+            // different program. The pdb's compilation options (key NUL value
+            // NUL ...) carry the symbols the dll was compiled with.
+            var builtDefines = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var handle in pdb.GetCustomDebugInformation(System.Reflection.Metadata.EntityHandle.ModuleDefinition))
+            {
+                var info = pdb.GetCustomDebugInformation(handle);
+                if (pdb.GetGuid(info.Kind) != CompilationOptionsKind) continue;
+                var pairs = Encoding.UTF8.GetString(pdb.GetBlobBytes(info.Value)).Split('\0');
+                for (var i = 0; i + 1 < pairs.Length; i += 2)
+                    if (pairs[i] == "define")
+                        foreach (var symbol in pairs[i + 1].Split(',', StringSplitOptions.RemoveEmptyEntries))
+                            builtDefines.Add(symbol);
+            }
+            if (!builtDefines.SetEquals(complogDefines))
+                return $"{Path.GetFileName(dll)} was compiled with different preprocessor symbols than its baseline";
             return null;
         }
         catch (Exception e)

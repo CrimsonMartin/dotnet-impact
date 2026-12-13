@@ -92,8 +92,8 @@
         },
         "dotnetImpact.reusePreviousBuild": {
           "type": "boolean",
-          "default": true,
-          "description": "On the first save after reopening (or after an idle release), skip the rebuild when the previous session's build is provably still current: sources unchanged apart from the saved files, dlls byte-identical to the ones their hot-patch baselines were built from. The save then goes out as a hot patch. Anything that does not verify builds as before. Spawns nothing until that save."
+          "default": false,
+          "description": "On the first save after reopening (or after an idle release), hot-patch the save onto the previous session's build instead of rebuilding, when that build is provably still current: sources byte-identical to its hot-patch baselines apart from the saved files, dlls identical to the ones those baselines were built from. Anything that does not verify builds as before. Spawns nothing until that save. Off by default: the first save itself is usually slower this way (the delta service compiles from cold), only the saves after it are faster."
         },
         "dotnetImpact.warmStart": {
           "type": "boolean",

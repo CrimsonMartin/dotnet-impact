@@ -113,6 +113,23 @@ export class HotPatcher {
     return this.liveHosts().length > 0;
   }
 
+  /**
+   * Have the delta service pay the first emit's fixed costs now (session
+   * start, the loaded projects' compilations) instead of inside the next
+   * save. Needs live hosts (their capability set shapes the session) and an
+   * epoch with nothing committed; otherwise a no-op. Never throws.
+   */
+  async prime(): Promise<void> {
+    try {
+      if (this.gen > 0 || this.loaded.size === 0 || !this.proc || !this.ready) return;
+      const caps = intersectCapabilities(this.liveHosts().map((h) => h.capabilities));
+      if (!caps) return;
+      await this.request({ cmd: "prime", caps });
+    } catch {
+      /* an optimization only */
+    }
+  }
+
   /** Spawn the delta service in the background (no-op once it is up). */
   prestart(): void {
     void this.ensureStarted().catch(() => false);
