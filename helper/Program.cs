@@ -108,7 +108,12 @@ TestSessionInfo? EnsureSession(string dll)
         TryStop(dll, s.Info); // dll rebuilt: never reuse the stale testhost
     }
     var handler = new SessionHandler();
-    wrapper.StartTestSession(new[] { dll }, RunSettings, handler);
+    // StartTestSession blocks on the reply. A vstest.console without the
+    // test-session API (18.12+, shipped with the .NET 11 SDK) logs "Invalid
+    // Message" and never answers, so the call must not run on this thread.
+    var start = Task.Run(() => wrapper.StartTestSession(new[] { dll }, RunSettings, handler));
+    if (!start.Wait(TimeSpan.FromSeconds(60)))
+        throw new SessionsUnsupportedException();
     if (!handler.Done.Wait(TimeSpan.FromSeconds(60)))
     {
         // The platform may still finish this start later; track it so the
@@ -189,6 +194,14 @@ while ((line = Console.ReadLine()) != null)
 
         Emit(new { id, type = "done", ok = false, error = $"unknown cmd: {cmd}" });
     }
+    catch (SessionsUnsupportedException e)
+    {
+        // The wrapper is stuck inside the unanswered request and is not
+        // reentrant: report, then exit so nothing waits on this process.
+        Console.Error.WriteLine($"[session] {e.Message}");
+        Emit(new { id, type = "done", ok = false, error = e.Message });
+        Environment.Exit(4);
+    }
     catch (Exception e)
     {
         Emit(new { id, type = "done", ok = false, error = e.Message });
@@ -197,6 +210,13 @@ while ((line = Console.ReadLine()) != null)
 
 foreach (var (dll, s) in sessions.ToArray()) TryStop(dll, s.Info);
 wrapper.EndSession();
+
+/// <summary>vstest.console never answered StartTestSession; the helper exits with code 4, which the client reads.</summary>
+sealed class SessionsUnsupportedException : Exception
+{
+    public SessionsUnsupportedException()
+        : base("test sessions unsupported: vstest.console did not answer StartTestSession within 60s") { }
+}
 
 sealed class SessionHandler : ITestSessionEventsHandler
 {
