@@ -11,7 +11,16 @@ import {
   parseCoberturaLineHits,
   preferredCollector,
 } from "./coverage";
-import { classesRecord, discoverTests, parseListedTests } from "./discover";
+import {
+  classesRecord,
+  diffListings,
+  DiscoveryCache,
+  DiscoveryConfirmation,
+  discoverTests,
+  MetadataLister,
+  outermostClass,
+  parseListedTests,
+} from "./discover";
 import { mtpListTests, mtpOutcomes, mtpRun, parseMtpRunOutput } from "./mtp";
 import {
   affectedTestProjects,
@@ -195,13 +204,104 @@ export class Runner {
     return path.join(this.shadow.dir, toRepoRelative(this.repoRoot, repoFile));
   }
 
+  private discoveryCachePath(): string {
+    return path.join(cacheDirFor(this.repoRoot), "discovery-cache.json");
+  }
+
+  private loadDiscoveryCache(): DiscoveryCache {
+    try {
+      const loaded = JSON.parse(fs.readFileSync(this.discoveryCachePath(), "utf8"));
+      // v2 cached classes only; a version bump re-discovers once to get methods.
+      if (loaded?.version === 3 && loaded.projects) return loaded;
+    } catch {
+      /* fresh */
+    }
+    return { version: 3, projects: {} };
+  }
+
+  private saveDiscoveryCache(cache: DiscoveryCache, live: Set<string>): void {
+    // Drop cache rows for projects that no longer exist.
+    for (const rel of Object.keys(cache.projects)) if (!live.has(rel)) delete cache.projects[rel];
+    fs.mkdirSync(path.dirname(this.discoveryCachePath()), { recursive: true });
+    fs.writeFileSync(this.discoveryCachePath(), JSON.stringify(cache, null, 1));
+  }
+
+  /**
+   * Bring the shadow's built test assemblies up to date for the given test
+   * projects, as cheaply as the state on disk allows. Returns the projects
+   * whose build FAILED (their dlls are from older sources).
+   *
+   * - Shadow builds this cache already knows about (own-stamps.json, written
+   *   by every successful minimal build): the same minimal rebuild a save
+   *   uses. Projects whose own sources are unchanged since their last shadow
+   *   build are not rebuilt at all — a project that is "dirty" for discovery
+   *   only because an earlier session edited AND BUILT it costs no build —
+   *   and what does build feeds the next save (stamps, hot-patch baselines)
+   *   instead of being thrown away.
+   * - No recorded shadow builds (first open): one solution build (restores,
+   *   dependency-correct, internally parallel), else per project.
+   * - A test project that still has no built assembly afterwards (a solution
+   *   that does not list it) gets its own build.
+   */
+  private async buildForDiscovery(
+    dirty: Array<{ p: ProjectInfo; rel: string }>,
+    opts: { onPhase?: (message: string) => void; buildImpl?: (csprojAbs: string) => Promise<void> }
+  ): Promise<Set<string>> {
+    const failed = new Set<string>();
+    if (opts.buildImpl) {
+      let n = 0;
+      for (const d of dirty) {
+        opts.onPhase?.(`building ${d.p.name} (${++n}/${dirty.length})`);
+        await opts.buildImpl(this.shadowPath(d.p.csproj));
+      }
+      return failed;
+    }
+    const plainBuild = (target: string) =>
+      exec("dotnet", ["build", target, "--nologo", "--verbosity", "quiet"], this.shadow!.dir);
+
+    if (fs.existsSync(path.join(cacheDirFor(this.repoRoot), "own-stamps.json"))) {
+      opts.onPhase?.(`checking builds of ${dirty.length} changed test project${dirty.length === 1 ? "" : "s"}`);
+      const built = await this.buildProjects(new Set(dirty.map((d) => d.rel)));
+      for (const rel of built.failedRels) failed.add(rel);
+    } else {
+      const sln = fs
+        .readdirSync(this.repoRoot)
+        .find((f) => f.toLowerCase().endsWith(".sln") || f.toLowerCase().endsWith(".slnx"));
+      let slnOk = false;
+      if (sln && dirty.length > 1) {
+        opts.onPhase?.(`building solution ${sln}`);
+        slnOk = (await plainBuild(path.join(this.shadow!.dir, sln))).code === 0;
+      }
+      if (!slnOk) {
+        let n = 0;
+        for (const d of dirty) {
+          opts.onPhase?.(`building ${d.p.name} (${++n}/${dirty.length})`);
+          await plainBuild(this.shadowPath(d.p.csproj));
+        }
+      }
+    }
+    for (const d of dirty) {
+      if (failed.has(d.rel) || this.findTestDlls(d.rel).length > 0) continue;
+      opts.onPhase?.(`building ${d.p.name}`);
+      await plainBuild(this.shadowPath(d.p.csproj));
+    }
+    return failed;
+  }
+
   /**
    * Discover test methods across all test projects, fast:
    * - projects whose sources are unchanged since the cached discovery are
    *   skipped entirely (stamp = newest source mtime + file count + path digest);
-   * - dirty projects get one build (the solution when present — dependency-
-   *   correct and internally parallel — else serial per-project), then
-   *   `--list-tests --no-build` runs in parallel.
+   * - dirty projects are brought up to date with the cheapest correct build
+   *   (see buildForDiscovery), then listed.
+   *
+   * Listing is the framework's own (`dotnet test --list-tests --no-build`, in
+   * parallel) unless `fast` is set: then the built assemblies' metadata is
+   * read instead (milliseconds for all projects together) and those rows are
+   * marked unconfirmed until confirmDiscovery() has compared them with the
+   * framework's listing. Callers that need the authoritative list right away
+   * (the CLI) leave `fast` off and never see an unconfirmed row.
+   *
    * Returns repo-relative csproj -> method FQNs (theory args stripped) for
    * every test project; derive classes with classesRecord() when needed.
    */
@@ -209,37 +309,35 @@ export class Runner {
     opts: {
       parallel?: number;
       force?: boolean;
+      /** Metadata listing first; confirmDiscovery() makes it authoritative later. */
+      fast?: boolean;
       onPhase?: (message: string) => void;
       /** Test seam: replaces `dotnet test --list-tests` per project. */
       discoverImpl?: (csproj: string, cwd: string, noBuild: boolean) => Promise<string[]>;
       /** Test seam: replaces the warm build (also skips the solution-build shortcut). */
       buildImpl?: (csprojAbs: string) => Promise<void>;
+      /** Test seam: replaces the metadata listing helper. */
+      listImpl?: MetadataLister;
     } = {}
   ): Promise<Record<string, string[]>> {
     if (!this.shadow) await this.prepare();
     const graph = this.projectGraph();
-    const cachePath = path.join(cacheDirFor(this.repoRoot), "discovery-cache.json");
-    let cache: { version: 3; projects: Record<string, { stamp: string; methods: string[] }> } = {
-      version: 3,
-      projects: {},
-    };
-    try {
-      const loaded = JSON.parse(fs.readFileSync(cachePath, "utf8"));
-      // v2 cached classes only; a version bump re-discovers once to get methods.
-      if (loaded?.version === 3) cache = loaded;
-    } catch {
-      /* fresh */
-    }
+    const cache = this.loadDiscoveryCache();
 
     const projects = testProjects(graph);
     const result: Record<string, string[]> = {};
+    /** Projects whose methods in `result` no framework listing has confirmed. */
+    const unconfirmed = new Set<string>();
     const dirty: Array<{ p: ProjectInfo; rel: string; stamp: string }> = [];
     for (const p of projects) {
       const rel = toRepoRelative(this.repoRoot, p.csproj);
       const stamp = sourceStamp(p.dir); // real repo is the source of truth
       const cached = cache.projects[rel];
-      if (!opts.force && cached && cached.stamp === stamp) {
+      // A metadata-only row is good enough for a fast caller; an authoritative
+      // caller re-lists it.
+      if (!opts.force && cached && cached.stamp === stamp && (opts.fast || !cached.unconfirmed)) {
         result[rel] = cached.methods;
+        if (cached.unconfirmed) unconfirmed.add(rel);
       } else {
         dirty.push({ p, rel, stamp });
       }
@@ -247,48 +345,54 @@ export class Runner {
     if (dirty.length === 0) return result;
     opts.onPhase?.(`discovering tests in ${dirty.length}/${projects.length} changed projects`);
 
-    // Build phase for dirty projects: prefer one solution build.
-    const build =
-      opts.buildImpl ??
-      (async (csprojAbs: string) => {
-        await exec(
-          "dotnet",
-          ["build", csprojAbs, "--nologo", "--verbosity", "quiet"],
-          this.shadow!.dir
-        );
-      });
-    const sln = fs
-      .readdirSync(this.repoRoot)
-      .find((f) => f.toLowerCase().endsWith(".sln") || f.toLowerCase().endsWith(".slnx"));
-    let slnOk = false;
-    if (!opts.buildImpl && sln && dirty.length > 1) {
-      opts.onPhase?.(`building solution ${sln}`);
-      const res = await exec(
-        "dotnet",
-        ["build", path.join(this.shadow!.dir, sln), "--nologo", "--verbosity", "quiet"],
-        this.shadow!.dir
+    const buildFailed = await this.buildForDiscovery(dirty, opts);
+    // A project whose build (or a dependency's) failed lists from its
+    // PREVIOUS assembly: show that, but never cache it under the new stamp.
+    const stale = (rel: string) =>
+      buildFailed.size > 0 && this.relClosure(rel).some((r) => buildFailed.has(r));
+    // Same post-sync guard as minimalBuild's stamp recording (#16): an edit
+    // landing after the overlay sync is in the stamp but not in the listed
+    // build; caching it would serve stale methods until the next unrelated
+    // edit. Skip the row; next run re-lists.
+    const cacheable = (d: { rel: string; stamp: string }) =>
+      stampNewestMs(d.stamp) < this.syncedAtMs && !stale(d.rel);
+
+    // Fast listing: one helper process reads every dirty project's metadata.
+    let slow = dirty;
+    if (opts.fast) {
+      opts.onPhase?.(`reading tests from ${dirty.length} built test assembl${dirty.length === 1 ? "y" : "ies"}`);
+      const lister = opts.listImpl ?? ((items) => this.staticMapper.listTests(items));
+      const listed = await lister(dirty.map((d) => ({ csproj: d.rel, dlls: this.findTestDlls(d.rel) }))).catch(
+        () => null
       );
-      slnOk = res.code === 0;
-    }
-    if (!slnOk) {
-      let n = 0;
+      slow = [];
       for (const d of dirty) {
-        opts.onPhase?.(`building ${d.p.name} (${++n}/${dirty.length})`);
-        await build(this.shadowPath(d.p.csproj));
+        const methods = listed?.projects[d.rel];
+        const previous = cache.projects[d.rel];
+        // Not usable: helper unavailable, assembly unreadable, an empty list
+        // (never trusted — it would blank the project), or this helper build
+        // is already known to disagree with the framework for this project.
+        if (!listed || !methods || methods.length === 0 || previous?.mismatch === listed.helperStamp) {
+          slow.push(d);
+          continue;
+        }
+        result[d.rel] = methods;
+        unconfirmed.add(d.rel);
+        if (cacheable(d)) cache.projects[d.rel] = { stamp: d.stamp, methods, unconfirmed: listed.helperStamp };
       }
     }
 
-    // Parallel discovery against the built outputs.
+    // Parallel framework listing against the built outputs.
     const discover = opts.discoverImpl ?? discoverTests;
     let next = 0;
     let done = 0;
     await Promise.all(
-      Array.from({ length: Math.min(Math.max(1, opts.parallel ?? 4), dirty.length) }, async () => {
+      Array.from({ length: Math.min(Math.max(1, opts.parallel ?? 4), slow.length) }, async () => {
         for (;;) {
           const i = next++;
-          if (i >= dirty.length) return;
-          const d = dirty[i];
-          opts.onPhase?.(`discovering ${d.p.name} (${++done}/${dirty.length})`);
+          if (i >= slow.length) return;
+          const d = slow[i];
+          opts.onPhase?.(`discovering ${d.p.name} (${++done}/${slow.length})`);
           try {
             // MTP projects (#23): `dotnet test --list-tests` exits 0 with
             // EMPTY output for them — list through the built app itself,
@@ -298,12 +402,9 @@ export class Runner {
                 ? await this.mtpDiscover(d.rel)
                 : await discover(this.shadowPath(d.p.csproj), this.shadow!.dir, true);
             result[d.rel] = methods;
-            // Same post-sync guard as minimalBuild's stamp recording (#16):
-            // an edit landing after the overlay sync is in the stamp but not
-            // in the discovered build; caching it would serve stale methods
-            // until the next unrelated edit. Skip the row; next run re-lists.
-            if (stampNewestMs(d.stamp) < this.syncedAtMs) {
-              cache.projects[d.rel] = { stamp: d.stamp, methods };
+            if (cacheable(d)) {
+              const mismatch = cache.projects[d.rel]?.mismatch;
+              cache.projects[d.rel] = { stamp: d.stamp, methods, ...(mismatch ? { mismatch } : {}) };
             }
           } catch {
             // Keep the stale cache row if we have one; better than losing the tree.
@@ -314,30 +415,160 @@ export class Runner {
       })
     );
 
-    // Drop cache rows for projects that no longer exist.
     const live = new Set(projects.map((p) => toRepoRelative(this.repoRoot, p.csproj)));
-    for (const rel of Object.keys(cache.projects)) if (!live.has(rel)) delete cache.projects[rel];
-    fs.mkdirSync(path.dirname(cachePath), { recursive: true });
-    fs.writeFileSync(cachePath, JSON.stringify(cache, null, 1));
+    this.saveDiscoveryCache(cache, live);
+    this.pruneMapAfterDiscovery(result, live, unconfirmed, opts.onPhase);
+    return result;
+  }
 
-    // Prune map rows for classes discovery no longer sees — without this the
-    // tree resurrects deleted/moved classes from the map forever (#17). A
-    // project whose discovery came back EMPTY is withheld from the alive set:
-    // discoverTests only throws on non-zero exit with zero methods, so an
-    // exit-0 run that listed nothing (unparsed MTP output, missing runner)
-    // would otherwise wipe measured coverage rows for untouched classes.
+  /**
+   * Prune map rows for classes discovery no longer sees — without this the
+   * tree resurrects deleted/moved classes from the map forever (#17). A
+   * project whose discovery came back EMPTY is withheld from the alive set:
+   * discoverTests only throws on non-zero exit with zero methods, so an
+   * exit-0 run that listed nothing (unparsed MTP output, missing runner)
+   * would otherwise wipe measured coverage rows for untouched classes. So is
+   * a project whose listing is metadata-only: rows die on the framework's
+   * word (confirmDiscovery), never on a first-pass reading.
+   */
+  private pruneMapAfterDiscovery(
+    result: Record<string, string[]>,
+    live: Set<string>,
+    withheld: Set<string>,
+    onPhase?: (message: string) => void
+  ): void {
     const alive = new Map<string, Set<string>>();
     for (const [rel, classes] of Object.entries(classesRecord(result))) {
-      if (classes.length > 0) alive.set(rel, new Set(classes));
+      if (classes.length === 0 || withheld.has(rel)) continue;
+      const set = new Set(classes);
+      // Static map rows fold Ns.Outer+Inner into Ns.Outer: a live nested
+      // class keeps its top-level row alive.
+      for (const cls of classes) if (cls.includes("+")) set.add(outermostClass(cls));
+      alive.set(rel, set);
     }
     const removed = this.map.prune(alive, live);
     if (removed.length > 0) {
-      opts.onPhase?.(`pruned ${removed.length} stale map entries`);
+      onPhase?.(`pruned ${removed.length} stale map entries`);
       for (const cls of removed) this.lastFailures.delete(cls);
       this.saveLastFailures();
       this.map.save();
     }
-    return result;
+  }
+
+  /** True while some project's cached test list is metadata-only (see confirmDiscovery). */
+  hasUnconfirmedDiscovery(): boolean {
+    return Object.values(this.loadDiscoveryCache().projects).some((row) => !!row.unconfirmed);
+  }
+
+  /**
+   * Second half of a `fast` discovery: list every metadata-only project
+   * through its test framework (`dotnet test --list-tests --no-build`, MTP
+   * apps through themselves) and reconcile.
+   *
+   * - Same list: the row is confirmed as it stands.
+   * - Different: the framework's list wins, the difference is logged, and the
+   *   project is remembered as one this metadata reader gets wrong — later
+   *   fast discoveries list it through the framework straight away (until the
+   *   helper itself changes).
+   * - No verdict (listing failed or came back empty, sources moved on, run
+   *   aborted): the row stays unconfirmed and the next call tries again.
+   *
+   * Meant for the background: abortable, and nothing waits on it. Returns the
+   * current per-project methods plus what changed, or null when there was
+   * nothing to confirm.
+   */
+  async confirmDiscovery(
+    opts: {
+      parallel?: number;
+      signal?: AbortSignal;
+      onPhase?: (message: string) => void;
+      /** Test seam: replaces `dotnet test --list-tests` per project. */
+      discoverImpl?: (csproj: string, cwd: string, noBuild: boolean, signal?: AbortSignal) => Promise<string[]>;
+    } = {}
+  ): Promise<DiscoveryConfirmation | null> {
+    if (!this.hasUnconfirmedDiscovery()) return null;
+    if (!this.shadow) await this.prepare();
+    const cache = this.loadDiscoveryCache();
+    const projects = testProjects(this.projectGraph());
+    const pending: Array<{ p: ProjectInfo; rel: string; stamp: string }> = [];
+    for (const p of projects) {
+      const rel = toRepoRelative(this.repoRoot, p.csproj);
+      const row = cache.projects[rel];
+      // Sources moved since the metadata listing: that row is already dead,
+      // the next discoverAll() re-lists the project.
+      if (row?.unconfirmed && row.stamp === sourceStamp(p.dir)) pending.push({ p, rel, stamp: row.stamp });
+    }
+    if (pending.length === 0 || opts.signal?.aborted) return null;
+
+    // No build: the metadata was read from assemblies built for exactly this
+    // source stamp, and whatever replaced them since was built from the same
+    // sources. A project whose assembly is gone fails its listing below and
+    // simply stays unconfirmed.
+    const discover = opts.discoverImpl ?? discoverTests;
+    const confirmed: string[] = [];
+    const differences: DiscoveryConfirmation["differences"] = {};
+    let next = 0;
+    await Promise.all(
+      Array.from({ length: Math.min(Math.max(1, opts.parallel ?? 4), pending.length) }, async () => {
+        for (;;) {
+          const i = next++;
+          if (i >= pending.length || opts.signal?.aborted) return;
+          const d = pending[i];
+          opts.onPhase?.(`confirming tests of ${d.p.name}`);
+          let listed: string[];
+          try {
+            listed =
+              d.p.usesMtpRunner && !opts.discoverImpl
+                ? await this.mtpDiscover(d.rel)
+                : await discover(this.shadowPath(d.p.csproj), this.shadow!.dir, true, opts.signal);
+          } catch (e) {
+            if (!opts.signal?.aborted)
+              this.logSink(`discovery: ${d.p.name}: framework listing failed (${(e as Error).message.slice(0, 200)}); keeping the metadata listing`);
+            continue;
+          }
+          if (opts.signal?.aborted) return; // a killed listing proves nothing
+          const row = cache.projects[d.rel];
+          if (listed.length === 0 && row.methods.length > 0) {
+            // Same caution as pruning: an exit-0 listing that printed nothing
+            // is not evidence the tests are gone.
+            this.logSink(`discovery: ${d.p.name}: framework listing came back empty; keeping the metadata listing`);
+            continue;
+          }
+          const diff = diffListings(row.methods, listed);
+          if (diff.missed.length === 0 && diff.extra.length === 0) {
+            delete row.unconfirmed;
+            confirmed.push(d.rel);
+            continue;
+          }
+          const sample = [...diff.missed.map((m) => `+${m}`), ...diff.extra.map((m) => `-${m}`)].slice(0, 4).join(", ");
+          this.logSink(
+            `discovery: ${d.p.name}: metadata listing differs from the test framework's ` +
+              `(${diff.missed.length} missed, ${diff.extra.length} extra: ${sample}) — ` +
+              `using the framework's listing for this project from now on`
+          );
+          cache.projects[d.rel] = { stamp: row.stamp, methods: listed, mismatch: row.unconfirmed };
+          differences[d.rel] = diff;
+          confirmed.push(d.rel);
+        }
+      })
+    );
+    if (confirmed.length === 0) return null;
+
+    // Merge into what is on disk NOW: this ran in the background and must not
+    // resurrect rows a discoverAll() replaced meanwhile.
+    const latest = this.loadDiscoveryCache();
+    const methods: Record<string, string[]> = {};
+    for (const rel of confirmed) {
+      if (latest.projects[rel]?.stamp !== cache.projects[rel].stamp || !latest.projects[rel]?.unconfirmed) continue;
+      latest.projects[rel] = cache.projects[rel];
+      methods[rel] = cache.projects[rel].methods;
+    }
+    const live = new Set(projects.map((p) => toRepoRelative(this.repoRoot, p.csproj)));
+    this.saveDiscoveryCache(latest, live);
+    // Rows the first pass was not allowed to prune die now, on the
+    // framework's word. Only the projects just confirmed are judged.
+    this.pruneMapAfterDiscovery(methods, live, new Set(), opts.onPhase);
+    return { methods, differences };
   }
 
   /** Changed files vs a git base ref plus uncommitted changes (repo-relative). */
@@ -1483,6 +1714,20 @@ export class Runner {
       return { mapped: this.map.classCount, failed };
     }
 
+    // The same skip across sessions: `staticMapCurrent` dies with the process,
+    // so every new session used to recompute a map identical to the one on
+    // disk. The identity recorded after the last computation — helper build,
+    // shadow source stamps, the exact assemblies read — says whether the
+    // helper would see the same inputs; the recorded class list says whether
+    // the map still holds what it produced (a deleted or pruned map must
+    // recompute). `refresh` asks for a clean static baseline: never skipped.
+    const identity = alreadyBuilt || builtOk ? await this.staticMapIdentity(graph, stampsBefore) : null;
+    if (alreadyBuilt && !opts.refresh && identity && this.staticMapMatches(identity)) {
+      opts.onPhase?.("map current for this shadow (computed in an earlier session) — skipping static re-computation");
+      this.staticMapCurrent = true;
+      return { mapped: this.map.classCount, failed };
+    }
+
     // Static closure over the built assemblies.
     opts.onPhase?.("computing static impact map");
     const result = await this.staticMapper.compute(this.shadow!.dir, graph);
@@ -1534,7 +1779,101 @@ export class Runner {
     }
     this.map.save();
     this.staticMapCurrent = true; // map now reflects this shadow state
+    // Only a complete computation over a known-good build may vouch for later
+    // sessions; anything else leaves no record and recomputes next time.
+    if (!cancelled && identity && (alreadyBuilt || builtOk)) {
+      this.recordStaticMapIdentity(identity, Object.keys(result.classes));
+    } else {
+      this.forgetStaticMapIdentity();
+    }
     return { mapped: done, failed };
+  }
+
+  private staticMapStampPath(): string {
+    return path.join(cacheDirFor(this.repoRoot), "staticmap-stamp.json");
+  }
+
+  /**
+   * Everything the static map is a function of, as one comparable string:
+   * the helper build, the shadow's source stamps (the helper reads sources
+   * next to IL), and the identity (path, mtime, size) of each assembly and
+   * PDB it would open. Null when the helper is unavailable.
+   */
+  private async staticMapIdentity(graph: ProjectGraph, shadowStamps: Record<string, string>): Promise<string | null> {
+    const helper = await this.staticMapper.helperStamp();
+    if (!helper) return null;
+    const stat = (p: string): string => {
+      try {
+        const s = fs.statSync(p);
+        return `${s.mtimeMs}:${s.size}`;
+      } catch {
+        return "-";
+      }
+    };
+    const assemblies: string[] = [];
+    for (const p of graph.projects.values()) {
+      const dll = findBuiltDll(this.shadow!.dir, p, this.repoRoot);
+      const rel = toRepoRelative(this.repoRoot, p.csproj);
+      assemblies.push(
+        dll
+          ? `${rel}|${p.isTestProject ? "t" : "s"}|${dll}|${stat(dll)}|${stat(dll.replace(/\.dll$/i, ".pdb"))}`
+          : `${rel}|missing`
+      );
+    }
+    assemblies.sort();
+    const stamps = Object.keys(shadowStamps)
+      .sort()
+      .map((k) => `${k}=${shadowStamps[k]}`);
+    return JSON.stringify({ helper, stamps, assemblies });
+  }
+
+  /** True when the recorded computation saw exactly `identity` and the map still holds its classes. */
+  private staticMapMatches(identity: string): boolean {
+    try {
+      const saved = JSON.parse(fs.readFileSync(this.staticMapStampPath(), "utf8")) as {
+        v?: number;
+        identity?: string;
+        classes?: string[];
+      };
+      if (saved.v !== 1 || saved.identity !== identity || !Array.isArray(saved.classes)) return false;
+      return saved.classes.every((c) => this.map.has(c));
+    } catch {
+      return false;
+    }
+  }
+
+  private recordStaticMapIdentity(identity: string, classes: string[]): void {
+    try {
+      fs.writeFileSync(this.staticMapStampPath(), JSON.stringify({ v: 1, identity, classes }));
+    } catch {
+      /* best-effort: without it the next session recomputes */
+    }
+  }
+
+  private forgetStaticMapIdentity(): void {
+    try {
+      fs.rmSync(this.staticMapStampPath(), { force: true });
+    } catch {
+      /* ignore */
+    }
+  }
+
+  /**
+   * Discovered test classes the impact map has no row for — the trigger for
+   * an automatic map build. A nested class (Ns.Outer+Inner, as test
+   * frameworks name it) is covered by its top-level class's row: the static
+   * map folds nested classes into it, and class filters select both. Counting
+   * those as unmapped rebuilt the map on every single startup of any repo
+   * with a nested test class.
+   */
+  unmappedClasses(discovered: Record<string, string[]>): string[] {
+    const out = new Set<string>();
+    for (const classes of Object.values(classesRecord(discovered))) {
+      for (const cls of classes) {
+        if (!this.map.has(cls) && !this.map.has(outermostClass(cls))) out.add(cls);
+      }
+    }
+    return [...out].sort();
   }
 
   // ---------- live map refresh ----------

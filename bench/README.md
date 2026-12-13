@@ -113,6 +113,30 @@ processes before ready, classes missing from the map, files reported changed
 while closed, fast-path hits per save). A count that moved is a behaviour
 change; a millisecond delta under 5% or 5 ms is reported as noise.
 
+`--scenario` picks what happened while the editor was closed (applied before every session; default `warm`):
+
+| scenario | what changed while closed |
+|----------|---------------------------|
+| `warm` | nothing |
+| `cold` | first open ever (the per-repo cache is deleted before each session) |
+| `session-edit` | nothing since the last session, in which two test projects were edited and rebuilt by saves |
+| `edit-test` | one `.cs` in a test project |
+| `edit-src` | one `.cs` in a non-test project |
+| `commit` | one committed `.cs` edit (HEAD moved) |
+| `touch-fixture` | a content file (`.xml`/`.json`/`.txt`) in a test project |
+
+```bash
+node bench/startup.mjs --root /tmp/fixture --scenario edit-test --no-saves --startup-run --runs 5 --out /tmp/edit-test.json
+```
+
+`ready_ms` is the time until the tree is final; `startup_run` (with
+`--startup-run`) is the affected-test run the extension starts for files that
+changed while closed, and `verified_ms` their sum; `confirm` is the
+background framework listing that follows a metadata-first discovery
+(`--authoritative` makes discovery wait for the framework listing instead).
+Medians of sessions 2..N; run both labels back to back, other load on the
+machine moves these numbers a lot.
+
 ## Smoke guard
 
 ```bash

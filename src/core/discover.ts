@@ -75,6 +75,59 @@ export function classesRecord(
   return out;
 }
 
+/** One project's row in discovery-cache.json. */
+export interface DiscoveryRow {
+  /** sourceStamp() of the project directory the methods were listed for. */
+  stamp: string;
+  methods: string[];
+  /**
+   * Set while `methods` came from build metadata and the test framework's own
+   * listing has not confirmed them yet. The value is the identity of the
+   * helper build that read the metadata.
+   */
+  unconfirmed?: string;
+  /**
+   * The helper build whose metadata listing disagreed with the framework's
+   * for this project: while that helper is in use, the project is listed
+   * through the framework directly.
+   */
+  mismatch?: string;
+}
+
+export interface DiscoveryCache {
+  version: 3;
+  projects: Record<string, DiscoveryRow>;
+}
+
+/** Lists test methods per repo-relative csproj from built assemblies' metadata. */
+export type MetadataLister = (
+  items: Array<{ csproj: string; dlls: string[] }>
+) => Promise<{ projects: Record<string, string[]>; helperStamp: string } | null>;
+
+/** What confirmDiscovery() settled. */
+export interface DiscoveryConfirmation {
+  /** Authoritative methods of every project it reached a verdict on. */
+  methods: Record<string, string[]>;
+  /** Projects where the metadata listing was wrong: tests it missed / listed in excess. */
+  differences: Record<string, { missed: string[]; extra: string[] }>;
+}
+
+/** Metadata listing vs the framework's: what metadata missed, what it listed in excess. */
+export function diffListings(metadata: string[], framework: string[]): { missed: string[]; extra: string[] } {
+  const meta = new Set(metadata);
+  const real = new Set(framework);
+  return {
+    missed: framework.filter((m) => !meta.has(m)).sort(),
+    extra: metadata.filter((m) => !real.has(m)).sort(),
+  };
+}
+
+/** Ns.Outer+Inner+Deep -> Ns.Outer: the top-level class a nested test class lives in. */
+export function outermostClass(cls: string): string {
+  const plus = cls.indexOf("+");
+  return plus < 0 ? cls : cls.slice(0, plus);
+}
+
 /**
  * List test methods (fully qualified, theory args stripped) in a test project
  * via `dotnet test --list-tests`.
@@ -82,13 +135,17 @@ export function classesRecord(
 export async function discoverTests(
   csproj: string,
   cwd: string,
-  noBuild = false
+  noBuild = false,
+  signal?: AbortSignal
 ): Promise<string[]> {
   const res = await exec(
     "dotnet",
     ["test", csproj, "--list-tests", ...(noBuild ? ["--no-build"] : []), "--nologo", "--verbosity", "quiet"],
-    cwd
+    cwd,
+    10 * 60 * 1000,
+    signal
   );
+  if (signal?.aborted) throw new Error("test discovery cancelled");
   const methods = parseListedTests(res.stdout);
   if (res.code !== 0 && methods.length === 0) {
     throw new Error(`test discovery failed for ${csproj}: ${res.stderr || res.stdout}`);

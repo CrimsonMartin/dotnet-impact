@@ -107,9 +107,15 @@ export class StaticMapper {
     const bin = path.join(cacheDirFor(this.repoRoot), "staticmap-bin");
     const dll = path.join(bin, "ImpactStaticMap.dll");
     const stamp = path.join(bin, ".source-stamp");
-    const src =
-      fs.readFileSync(path.join(this.helperSrcDir, "Program.cs"), "utf8") +
-      fs.readFileSync(path.join(this.helperSrcDir, "ImpactStaticMap.csproj"), "utf8");
+    // Every source file of the helper: a stale binary must never answer for
+    // code that changed (Program.cs first keeps the pre-TestLister ordering).
+    const sources = fs
+      .readdirSync(this.helperSrcDir)
+      .filter((f) => f.endsWith(".cs") && f !== "Program.cs")
+      .sort();
+    const src = ["Program.cs", "ImpactStaticMap.csproj", ...sources]
+      .map((f) => fs.readFileSync(path.join(this.helperSrcDir, f), "utf8"))
+      .join("");
     const want = hash(src);
     try {
       if (fs.existsSync(dll) && fs.readFileSync(stamp, "utf8") === want) return { dll, stamp: want };
@@ -129,6 +135,50 @@ export class StaticMapper {
     }
     fs.writeFileSync(stamp, want);
     return { dll, stamp: want };
+  }
+
+  /** Identity of the helper build that would answer right now (null: unavailable). */
+  async helperStamp(): Promise<string | null> {
+    return (await this.ensureHelper())?.stamp ?? null;
+  }
+
+  /**
+   * Test methods per project, read from the built test assemblies' metadata
+   * (helper-static/TestLister.cs): no test host, no `dotnet test` process per
+   * project. A first answer the framework's own listing confirms later —
+   * built to over-list in doubt. Returns null when the helper is unavailable;
+   * a project the helper could not read is absent from `projects`.
+   */
+  async listTests(
+    items: Array<{ csproj: string; dlls: string[] }>
+  ): Promise<{ projects: Record<string, string[]>; helperStamp: string } | null> {
+    const helper = await this.ensureHelper();
+    if (!helper) return null;
+    const inputFile = path.join(cacheDirFor(this.repoRoot), `testlist-input-${process.pid}.json`);
+    try {
+      fs.mkdirSync(path.dirname(inputFile), { recursive: true });
+      fs.writeFileSync(inputFile, JSON.stringify(items));
+      const res = await exec("dotnet", [helper.dll, "--list-tests", inputFile], path.dirname(inputFile), 2 * 60 * 1000);
+      if (res.code !== 0) {
+        this.log(`metadata test listing failed: ${(res.stderr || res.stdout).slice(0, 400)}`);
+        return null;
+      }
+      const parsed = JSON.parse(res.stdout) as {
+        projects?: Record<string, string[]>;
+        failed?: Array<{ csproj: string; reason: string }>;
+      };
+      for (const f of parsed.failed ?? []) this.log(`metadata test listing skipped ${f.csproj}: ${f.reason}`);
+      return { projects: parsed.projects ?? {}, helperStamp: helper.stamp };
+    } catch (e) {
+      this.log(`metadata test listing unusable: ${String(e)}`);
+      return null;
+    } finally {
+      try {
+        fs.rmSync(inputFile, { force: true });
+      } catch {
+        /* ignore */
+      }
+    }
   }
 
   /**
