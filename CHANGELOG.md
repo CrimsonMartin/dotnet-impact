@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.2
+
+- pi extension: a `/impact` or `impact_run` over the whole working tree no longer ends its failure message with "after the edit to ."; it reads "1 of 3 affected test(s) failed."
+
 ## 0.6.1
 
 - No functional changes. The npm package `dotnet-impact` is now published from the release workflow through npm trusted publishing (OIDC), with no stored token.
