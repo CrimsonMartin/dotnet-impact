@@ -242,7 +242,9 @@ export function statusLine(report: HookRunReport): string {
  */
 export function failureMessage(report: HookRunReport, label: string): string | undefined {
   if (report.status !== "failed" && report.status !== "build-failed") return undefined;
-  return hookOutputFor(report, label)?.reason;
+  if (label) return hookOutputFor(report, label)?.reason;
+  // A run over the whole working tree has no file to name.
+  return hookOutputFor(report, "\0")?.reason?.replace(" after the edit to \0", "");
 }
 
 /** What an on-demand run (`/impact`, `impact_run`) shows: always one answer. */
