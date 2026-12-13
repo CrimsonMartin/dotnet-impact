@@ -68,7 +68,7 @@ const USAGE =
   "       impact cache <status|prune|clear> [--dry-run] [--stale-days <n>] [--max-size-gb <n>]\n" +
   "       impact serve [--idle-minutes <n>] [--detach|--stop|--status]\n" +
   "       impact init [--git-hook pre-commit|pre-push] [--lint-staged] [--pre-commit-config]\n" +
-  "                   [--claude-code] [--agents-md] [--ci github] [--dry-run] [--force]\n" +
+  "                   [--claude-code] [--agents-md] [--pi] [--ci github] [--dry-run] [--force]\n" +
   "       impact hook claude-code [--timeout <seconds>] [--no-daemon]";
 
 /** Default wait for the shadow lock, as before --wait-lock existed. */

@@ -27,6 +27,8 @@ export interface InitOptions {
   preCommitConfig?: boolean;
   claudeCode?: boolean;
   agentsMd?: boolean;
+  /** pi: the dotnet-impact package (CLI + pi extension) in .pi/settings.json. */
+  pi?: boolean;
   ci?: "github";
   dryRun?: boolean;
   force?: boolean;
@@ -304,6 +306,31 @@ export function mergeClaudeSettings(
   return JSON.stringify(settings, null, indent) + "\n";
 }
 
+/** The pi package source `impact init --pi` adds (unpinned, so `pi update --extensions` moves it). */
+export const PI_PACKAGE_SOURCE = "npm:dotnet-impact";
+
+/**
+ * Add the dotnet-impact package to pi's project settings text
+ * (.pi/settings.json, `packages`: strings or `{source, ...}` objects; pi
+ * docs, packages.md). An existing dotnet-impact entry, pinned or filtered,
+ * is left as it is. Throws on unparseable JSON.
+ */
+export function mergePiSettings(existing: string | undefined): string {
+  const settings: Record<string, unknown> = existing && existing.trim() ? JSON.parse(existing) : {};
+  if (typeof settings !== "object" || settings === null || Array.isArray(settings)) {
+    throw new Error("settings.json is not a JSON object");
+  }
+  const packages = (settings.packages ??= []) as unknown[];
+  if (!Array.isArray(packages)) throw new Error('"packages" is not an array');
+  const isOurs = (p: unknown) => {
+    const src = typeof p === "string" ? p : p && typeof p === "object" ? (p as { source?: unknown }).source : undefined;
+    return typeof src === "string" && /^npm:dotnet-impact(@|$)/.test(src);
+  };
+  if (!packages.some(isOurs)) packages.push(PI_PACKAGE_SOURCE);
+  const indent = existing ? detectIndent(existing) : 2;
+  return JSON.stringify(settings, null, indent) + "\n";
+}
+
 function detectIndent(json: string): number {
   const m = json.match(/^( +)"/m);
   return m ? m[1].length : 2;
@@ -461,6 +488,25 @@ export function planInit(ctx: InitContext, opts: InitOptions): PlannedChange[] {
     plan.push(change(md, before, upsertMarkedBlock(before, agentSnippet(cmd, "generic"), MD_BEGIN, MD_END)));
   }
 
+  if (opts.pi) {
+    const file = path.join(repoRoot, ".pi", "settings.json");
+    const before = read(file);
+    try {
+      plan.push(
+        change(file, before, mergePiSettings(before), {
+          note: "pi installs the package once the project is trusted; or `pi install npm:dotnet-impact` for every project",
+        })
+      );
+    } catch (err) {
+      plan.push({
+        file,
+        action: "conflict",
+        before,
+        note: `${(err as Error).message}; add "${PI_PACKAGE_SOURCE}" to its "packages" yourself, or run \`pi install -l ${PI_PACKAGE_SOURCE}\``,
+      });
+    }
+  }
+
   if (opts.ci === "github") {
     const file = path.join(repoRoot, ".github", "workflows", "impact.yml");
     const before = read(file);
@@ -540,6 +586,7 @@ export const INIT_USAGE = [
   "  --pre-commit-config              add a local hook to .pre-commit-config.yaml (pre-commit.com)",
   "  --claude-code                    PostToolUse hook in .claude/settings.json + CLAUDE.md section",
   "  --agents-md                      AGENTS.md section for other coding agents",
+  "  --pi                             pi: the dotnet-impact package (CLI + extension) in .pi/settings.json",
   "  --ci github                      .github/workflows/impact.yml (affected tests on PRs)",
   "  --hook-timeout <seconds>         time budget for the Claude Code hook run (default 240)",
   "  --no-daemon                      Claude Code hook without the impact serve daemon",
@@ -616,6 +663,9 @@ export function parseInitArgs(argv: string[]): ParsedInit {
       case "--agents-md":
         o.agentsMd = true;
         break;
+      case "--pi":
+        o.pi = true;
+        break;
       case "--dry-run":
         o.dryRun = true;
         break;
@@ -626,8 +676,8 @@ export function parseInitArgs(argv: string[]): ParsedInit {
         errors.push(a.startsWith("--") ? `unknown flag: ${a}` : `init does not take arguments: ${a}`);
     }
   }
-  if (errors.length === 0 && !(o.gitHook || o.lintStaged || o.preCommitConfig || o.claudeCode || o.agentsMd || o.ci)) {
-    errors.push("init needs at least one of --git-hook, --lint-staged, --pre-commit-config, --claude-code, --agents-md, --ci");
+  if (errors.length === 0 && !(o.gitHook || o.lintStaged || o.preCommitConfig || o.claudeCode || o.agentsMd || o.pi || o.ci)) {
+    errors.push("init needs at least one of --git-hook, --lint-staged, --pre-commit-config, --claude-code, --agents-md, --pi, --ci");
   }
   return errors.length ? { errors } : { opts: o, errors };
 }

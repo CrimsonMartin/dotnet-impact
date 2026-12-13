@@ -176,6 +176,98 @@ The command in the generated files is `impact` when the running CLI is the
 one on PATH, otherwise `npx --yes dotnet-impact`; pass `--command <cmd>` to
 choose (say, `node tools/impact/out/cli.js`).
 
+## pi
+
+The `dotnet-impact` npm package is also a [pi](https://pi.dev) package: it
+carries a pi extension next to the CLI, so one install gives pi both.
+
+```
+pi install npm:dotnet-impact        # every project (~/.pi/agent/settings.json)
+pi install -l npm:dotnet-impact     # this project only (.pi/settings.json)
+impact init --pi                    # same as -l, merged into .pi/settings.json (--dry-run, --force as usual)
+```
+
+A project entry is installed and loaded once you trust the project in pi.
+To try it for one session: `pi -e npm:dotnet-impact`. The extension runs the
+package's own `out/cli.js`, so `impact` does not have to be on PATH (it falls
+back to `impact` on PATH when loaded from elsewhere). Needs the .NET SDK and
+git, like the CLI.
+
+What it does:
+
+- **After edits.** When pi's `edit` or `write` tool changes a `.cs`,
+  `.csproj`, `.props`, `.targets`, `.sln` or `.slnx` file that is inside a
+  git repository and under a .NET project or solution, the file is queued.
+  When the assistant message's tool calls have all finished (pi's
+  `turn_end`, before the next model request), the queue runs once per
+  repository: `impact run <files> --strict --format json --timeout 180 --wait-lock 180 --no-build-map`.
+  Several edits in one message are one run; runs for one repository never
+  overlap (they queue, and `--wait-lock` waits for any other impact process
+  holding the shadow worktree).
+- **What the model sees.** Failures and build errors come back as one
+  message in the conversation (a pi custom message, shown in the transcript),
+  the same compact list the Claude Code hook gives:
+
+  ```
+  impact: 7 of 10 affected test(s) failed after the edit to src/Domain0/D0_7.cs.
+  - T0.T0_0Tests.Works (src/Domain0/D0_7.cs:8): System.FormatException : The input string 'boom' was not in a correct format.
+  ...
+  ```
+
+  ```
+  impact: the build failed after the edit to src/Cart.cs; affected tests did not run.
+  - src/Cart.cs(12,5): CS1002 ; expected
+  ```
+
+  A pass or "nothing affected" costs no tokens: nothing is added, the pi
+  footer shows `impact: 10 passed`. The one exception is the first pass
+  after a failure in that repository, so the model knows the failure is
+  gone: `impact: the affected tests pass again after the edit to src/Domain0/D0_7.cs (10 passed).`
+- **Not verified never nags.** Without an impact map (a new worktree) the
+  per-edit run does not build one; the model gets this note once per
+  session, and the agent typically calls the tool right away:
+
+  ```
+  impact: this checkout has no impact map yet, so C# edits are not being tested. Call the impact_run tool once (the user can type /impact) to build it: about a solution build plus test discovery. Later edits are then tested automatically.
+  ```
+
+  A timeout, a busy lock, no dotnet and the like only show in the footer
+  (`impact: not verified (timeout)`). Without any CLI, the user (not the
+  model) gets one warning per session.
+- **On demand.** `/impact [files...]` runs the tests affected by the given
+  files, or with none by everything the branch changed plus uncommitted
+  edits, and posts the result in the transcript (the model sees it too; no
+  turn starts). In .NET repositories the extension also registers an
+  `impact_run` tool (optional `files`) so the agent can do the same before
+  it finishes. Both may build a missing map (timeout 900 s).
+- **Not in the way.** Outside a git repository, outside a .NET project, for
+  other file types and for edits made through `bash` it does nothing; the
+  tool is not registered in repositories without a `.sln`, `.slnx` or
+  project file in their top three levels, so other sessions pay no tokens
+  for it. `Esc` cancels a run (the files are retried at the next turn end).
+  After a restart or `/resume` the extension picks up the failing state and
+  the no-map note from the session.
+
+The daemon: unlike the Claude Code hook, the extension does not pass
+`--daemon`, because installing a pi package is not a decision to keep
+~0.9 GB resident. A running `impact serve` daemon serves its runs anyway;
+set `IMPACT_DAEMON=1` in pi's environment to have the first run start one
+(and `IMPACT_NO_DAEMON=1` to bypass it), exactly as for `impact run`.
+
+| Variable | |
+|---|---|
+| `IMPACT_PI=0` | disable the extension (no events, command or tool) |
+| `IMPACT_PI_TIMEOUT` | `--timeout`/`--wait-lock` seconds of the per-edit run (default 180) |
+| `IMPACT_PI_EXPLICIT_TIMEOUT` | the same for `/impact` and `impact_run` (default 900) |
+
+References (pi documentation, `docs/extensions.md` and `docs/packages.md`
+of `@earendil-works/pi-coding-agent`, checked against pi 1.10.0): the
+`tool_result` and `turn_end` events, `turn_end` returning `custom_message`
+entries and `continue`, `pi.registerCommand`, `pi.registerTool` with a JSON
+Schema, `pi.sendMessage`, and the package manifest (`pi.extensions`, the
+`pi-package` keyword, host packages as peer dependencies, which this
+extension avoids by importing nothing from pi).
+
 ## Other agents (AGENTS.md)
 
 ```
