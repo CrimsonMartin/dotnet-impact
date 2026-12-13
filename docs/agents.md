@@ -134,7 +134,10 @@ writes two things:
 
 `impact hook claude-code` reads the hook input Claude Code writes to stdin
 and does nothing unless `tool_input.file_path` is a `.cs`, `.csproj`,
-`.props`, `.targets`, `.sln` or `.slnx` file. For those it runs
+`.props`, `.targets`, `.sln` or `.slnx` file, or a `.razor`, `.cshtml`,
+`.resx`, `.config`, `.json` or `.xml` file inside a .NET project (not
+under `bin/`, `obj/`, `node_modules/` or a dot directory, and not a
+JavaScript toolchain file such as `package.json` or `tsconfig.json`). For those it runs
 `impact run <that file> --strict --format json --timeout <s> --wait-lock <s> --daemon --no-build-map`
 and answers in the hook output format:
 
@@ -197,7 +200,9 @@ What it does:
 
 - **After edits.** When pi's `edit` or `write` tool changes a `.cs`,
   `.csproj`, `.props`, `.targets`, `.sln` or `.slnx` file that is inside a
-  git repository and under a .NET project or solution, the file is queued.
+  git repository and under a .NET project or solution, or a `.razor`,
+  `.cshtml`, `.resx`, `.config`, `.json` or `.xml` file under a .NET project
+  (with the same exclusions as the Claude Code hook), the file is queued.
   When the assistant message's tool calls have all finished (pi's
   `turn_end`, before the next model request), the queue runs once per
   repository: `impact run <files> --strict --format json --timeout 180 --wait-lock 180 --no-build-map`.

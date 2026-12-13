@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- The Claude Code hook (`impact hook claude-code`) and the pi extension now also run the affected tests after an edit to a `.razor`, `.cshtml`, `.resx`, `.config`, `.json` or `.xml` file inside a .NET project, the file kinds `impact run` already handled with a project-level fallback; before, such edits ran no tests at all. Files of these kinds outside every project, under `bin/`, `obj/`, `node_modules/` or a dot directory (`.claude/`, `.vscode/`, ...), and JavaScript toolchain files (`package.json`, `tsconfig.json`, ...) start no run, so they produce no message, including in a checkout without an impact map. The generated lint-staged and pre-commit.com filters (`impact init`) are unchanged.
+
 ## 0.6.2
 
 - pi extension: a `/impact` or `impact_run` over the whole working tree no longer ends its failure message with "after the edit to ."; it reads "1 of 3 affected test(s) failed."

@@ -1,15 +1,21 @@
 import { spawn } from "child_process";
 import * as fs from "fs";
 import * as path from "path";
-import { HOOK_EXTENSIONS, HOOK_KILL_GRACE_S, HookRunReport, hookOutputFor, parseReport } from "./cliHook";
+import { HOOK_KILL_GRACE_S, HookRunReport, hookOutputFor, parseReport } from "./cliHook";
+import { editKind, findRepoRoot, inDotnetProject, isInside, safeReaddir, underDotnetProject } from "./editKinds";
+
+export { findRepoRoot, inDotnetProject, isInside, underDotnetProject };
 
 /**
  * The logic behind the pi extension (src/pi/extension.ts), kept free of any
  * pi import so it compiles and tests without pi installed.
  *
  * Flow: pi's `tool_result` event reports each finished `edit`/`write` call;
- * the session collects the C# and MSBuild files among them, grouped by git
- * repository. At `turn_end` (after every tool call of the assistant message
+ * the session collects the files among them whose edit can change test
+ * outcomes (editKinds.ts: C#, MSBuild and solution files under a .NET
+ * project or solution; project content such as json, config, resx, razor
+ * and cshtml under a .NET project file), grouped by git repository. At
+ * `turn_end` (after every tool call of the assistant message
  * has finished, before the next model request) the batch runs once per
  * repository: `impact run <files> --strict --format json --no-build-map`.
  * Failures come back as one compact message for the model; passes, nothing
@@ -26,8 +32,9 @@ export const PI_EDIT_TIMEOUT_S = 180;
 /** Default `--timeout` of an on-demand run (`/impact`, the `impact_run` tool); it may build the map. */
 export const PI_EXPLICIT_TIMEOUT_S = 900;
 
+/** Whether the file's kind can change test outcomes (no file system access). */
 export function isRelevantFile(file: string): boolean {
-  return HOOK_EXTENSIONS.includes(path.extname(file).toLowerCase());
+  return editKind(file) !== undefined;
 }
 
 /** The absolute file an edit/write tool call changed, if any. */
@@ -39,35 +46,7 @@ export function editedPath(toolName: string, input: unknown, cwd: string): strin
   return path.resolve(cwd, p.trim().replace(/^@/, ""));
 }
 
-/** The git work tree containing `file` (a `.git` dir or worktree file), without spawning git. */
-export function findRepoRoot(file: string, exists: (p: string) => boolean = fs.existsSync): string | undefined {
-  let dir = path.dirname(path.resolve(file));
-  for (;;) {
-    if (exists(path.join(dir, ".git"))) return dir;
-    const parent = path.dirname(dir);
-    if (parent === dir) return undefined;
-    dir = parent;
-  }
-}
-
 const PROJECT_FILE = /\.(csproj|fsproj|vbproj|sln|slnx)$/i;
-
-/**
- * Whether `file` sits under a .NET project or solution of `root`: some
- * directory from the file's up to the repo root holds a project or solution
- * file. A handful of readdirs, cached by the caller per directory.
- */
-export function underDotnetProject(file: string, root: string, readdir: (dir: string) => string[] = safeReaddir): boolean {
-  let dir = path.dirname(path.resolve(file));
-  const top = path.resolve(root);
-  for (;;) {
-    if (readdir(dir).some((n) => PROJECT_FILE.test(n))) return true;
-    if (dir === top) return false;
-    const parent = path.dirname(dir);
-    if (parent === dir || !isInside(parent, top)) return false;
-    dir = parent;
-  }
-}
 
 /** Whether a repo looks like .NET from its top levels (depth 0..2), for registering the tool. */
 export function repoLooksDotnet(root: string, readdir: (dir: string) => string[] = safeReaddir): boolean {
@@ -84,19 +63,6 @@ export function repoLooksDotnet(root: string, readdir: (dir: string) => string[]
     level = next.slice(0, 200);
   }
   return false;
-}
-
-function safeReaddir(dir: string): string[] {
-  try {
-    return fs.readdirSync(dir);
-  } catch {
-    return [];
-  }
-}
-
-export function isInside(file: string, dir: string): boolean {
-  const rel = path.relative(dir, file);
-  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
 }
 
 // ---------------------------------------------------------------------------
@@ -310,6 +276,8 @@ export interface PiImpactDeps {
   env?: NodeJS.ProcessEnv;
   repoRootOf?: (file: string) => string | undefined;
   isDotnet?: (file: string, root: string) => boolean;
+  /** Project content (editKind "content") counts only under a project file. */
+  inProject?: (file: string, root: string) => boolean;
 }
 
 export function envTimeout(env: NodeJS.ProcessEnv, name: string, fallback: number): number {
@@ -342,10 +310,20 @@ export class PiImpactSession {
     if (!file || !isRelevantFile(file)) return false;
     const root = (this.deps.repoRootOf ?? findRepoRoot)(file);
     if (!root || !isInside(file, root)) return false;
-    const key = `${root}\0${path.dirname(file)}`;
+    // Code (C#, MSBuild, solution files) under a .NET project or solution;
+    // project content (json, config, resx, razor, ...) only under a project
+    // file, the runner's own rule for it, so a package.json or a settings
+    // file elsewhere never starts a run or the no-map note. Build output,
+    // node_modules and dot directories never count (editKind).
+    const kind = editKind(file, root);
+    if (!kind) return false;
+    const key = `${kind}\0${root}\0${path.dirname(file)}`;
     let dotnet = this.dotnetCache.get(key);
     if (dotnet === undefined) {
-      dotnet = (this.deps.isDotnet ?? underDotnetProject)(file, root);
+      dotnet =
+        kind === "code"
+          ? (this.deps.isDotnet ?? underDotnetProject)(file, root)
+          : (this.deps.inProject ?? inDotnetProject)(file, root);
       this.dotnetCache.set(key, dotnet);
     }
     if (!dotnet) return false;

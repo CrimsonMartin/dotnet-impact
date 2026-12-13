@@ -21,6 +21,7 @@ import {
   runArgs,
   stateFromEntries,
   underDotnetProject,
+  inDotnetProject,
 } from "../core/piImpact";
 import impactPiExtension from "../pi/extension";
 
@@ -72,11 +73,12 @@ function harness(reports: Array<HookRunReport | ((files: string[]) => HookRunRep
     env: {},
     repoRootOf: (f) => (f.startsWith("/r/") ? "/r" : f.startsWith("/other/") ? "/other" : undefined),
     isDotnet: (f) => !f.startsWith("/r/web/"),
+    inProject: (f) => f.startsWith("/r/src/"),
   });
   return { session, calls, setCli: (v: boolean) => (cliPresent = v) };
 }
 
-test("only edit/write results on C# and MSBuild files are picked up", () => {
+test("only edit/write results on C#, MSBuild and project content files are picked up", () => {
   assert.equal(editedPath("edit", { path: "src/A.cs", edits: [] }, "/r"), path.resolve("/r", "src/A.cs"));
   assert.equal(editedPath("write", { path: "@src/A.cs", content: "" }, "/r"), path.resolve("/r", "src/A.cs"), "leading @ stripped");
   assert.equal(editedPath("write", { path: "/abs/B.cs" }, "/r"), path.resolve("/abs/B.cs"));
@@ -85,7 +87,8 @@ test("only edit/write results on C# and MSBuild files are picked up", () => {
   assert.equal(editedPath("edit", { path: "" }, "/r"), undefined);
   assert.equal(editedPath("edit", null, "/r"), undefined);
   for (const f of ["A.cs", "a.CS", "P.csproj", "Directory.Build.props", "x.targets", "S.sln", "S.slnx"]) assert.ok(isRelevantFile(f), f);
-  for (const f of ["README.md", "app.json", "x.ts", "a.csx"]) assert.ok(!isRelevantFile(f), f);
+  for (const f of ["appsettings.json", "App.config", "S.resx", "d.xml", "I.razor", "V.cshtml"]) assert.ok(isRelevantFile(f), f);
+  for (const f of ["README.md", "package.json", "tsconfig.json", "x.ts", "a.csx"]) assert.ok(!isRelevantFile(f), f);
 
   const { session } = harness();
   assert.equal(session.onToolResult("edit", { path: "src/A.cs" }, false, "/r"), true);
@@ -94,6 +97,49 @@ test("only edit/write results on C# and MSBuild files are picked up", () => {
   assert.equal(session.onToolResult("write", { path: "/tmp/C.cs" }, false, "/r"), false, "outside any repo");
   assert.equal(session.onToolResult("write", { path: "web/D.cs" }, false, "/r"), false, "not under a .NET project");
   assert.equal(session.onToolResult("bash", { command: "touch E.cs" }, false, "/r"), false);
+});
+
+test("project content is queued only inside a .NET project; tool settings, package.json and build output never", () => {
+  const { session } = harness();
+  assert.equal(session.onToolResult("edit", { path: "src/Web/appsettings.json" }, false, "/r"), true);
+  assert.equal(session.onToolResult("write", { path: "src/Web/Pages/Index.cshtml" }, false, "/r"), true);
+  assert.equal(session.onToolResult("edit", { path: "src/Web/Resources/S.resx" }, false, "/r"), true);
+  assert.equal(session.onToolResult("edit", { path: "docs/openapi.json" }, false, "/r"), false, "content outside every project");
+  assert.equal(session.onToolResult("edit", { path: "package.json" }, false, "/r"), false);
+  assert.equal(session.onToolResult("edit", { path: "src/Web/package.json" }, false, "/r"), false, "JavaScript toolchain json");
+  assert.equal(session.onToolResult("edit", { path: ".claude/settings.json" }, false, "/r"), false);
+  assert.equal(session.onToolResult("edit", { path: "src/.vscode/launch.json" }, false, "/r"), false, "dot directory");
+  assert.equal(session.onToolResult("edit", { path: "src/Web/bin/Debug/appsettings.json" }, false, "/r"), false);
+  assert.equal(session.onToolResult("edit", { path: "src/Web/node_modules/x/y.json" }, false, "/r"), false);
+  assert.equal(session.onToolResult("edit", { path: "src/Web/obj/Gen.cs" }, false, "/r"), false, "build output, code too");
+});
+
+test("a stray json edit in a checkout without a map runs nothing and leaves the no-map note unspent", async () => {
+  const { session, calls } = harness([report({ status: "not-verified", reason: "no-map" })]);
+  session.onToolResult("edit", { path: "package.json" }, false, "/r");
+  session.onToolResult("edit", { path: "docs/data.json" }, false, "/r");
+  assert.equal(session.hasPending(), false);
+  assert.deepEqual(await session.onTurnEnd("/r"), { failing: false });
+  assert.equal(calls.length, 0);
+  assert.equal(session.snapshot().noMapNoted, false);
+  session.onToolResult("edit", { path: "src/Web/appsettings.json" }, false, "/r");
+  const out = await session.onTurnEnd("/r");
+  assert.deepEqual(calls.map((c) => c.files), [["/r/src/Web/appsettings.json"]]);
+  assert.match(out.message ?? "", /no impact map yet/);
+});
+
+test("content needs a project file above it; a solution alone does not count", () => {
+  const tree: Record<string, string[]> = {
+    "/r": ["Shop.sln", "src", "docs"],
+    "/r/src": ["Web"],
+    "/r/src/Web": ["Web.csproj", "Resources"],
+    "/r/src/Web/Resources": ["S.resx"],
+  };
+  const readdir = (d: string) => tree[d] ?? [];
+  assert.ok(inDotnetProject("/r/src/Web/Resources/S.resx", "/r", readdir));
+  assert.ok(!inDotnetProject("/r/docs/data.json", "/r", readdir));
+  assert.ok(underDotnetProject("/r/docs/data.json", "/r", readdir), "the code rule (solution counts) is unchanged");
+  assert.ok(!inDotnetProject("/elsewhere/x.json", "/r", readdir));
 });
 
 test("repo root and .NET detection read the file system without spawning", () => {
