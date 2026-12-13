@@ -2,6 +2,7 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import * as vscode from "vscode";
+import { registerCacheFeatures } from "./cacheCommands";
 import { locateMethod, SourceLocation } from "./core/locate";
 import { LocateCache } from "./core/locateCache";
 import { buildTreeModel, locateCacheFor } from "./core/treeModel";
@@ -204,6 +205,15 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     vscode.commands.registerCommand("dotnetImpact.resumeLiveTesting", () => liveTesting?.resume()),
     vscode.commands.registerCommand("dotnetImpact.toggleLiveTesting", () => liveTesting?.toggle())
   );
+  // Cache ownership, daily background prune, cache commands (cacheCommands.ts).
+  registerCacheFeatures(context, {
+    repoRoot,
+    output,
+    stopHelpers: () => {
+      liveTesting?.pause();
+      deactivate();
+    },
+  });
 
   context.subscriptions.push(
     vscode.workspace.onDidSaveTextDocument((doc) => {
