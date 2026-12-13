@@ -166,7 +166,15 @@ for (let pass = 1; pass <= runs; pass++) {
     for (let i = 0; i < edits; i++) {
       const mark = logs.length;
       const r = await timed(() => doEdit(++supportLiteral));
-      perEdit.push({ ms: r.ms, ok: r.value.ok, fastpathHit: logs.slice(mark).some((m) => m.includes("fastpath=hit")) });
+      const fastpathHit = logs.slice(mark).some((m) => m.includes("fastpath=hit"));
+      perEdit.push({ ms: r.ms, ok: r.value.ok, fastpathHit });
+      // A miss is only explained by the log; print it (the first miss also
+      // gets everything before it, e.g. session and delta-service start).
+      if (!fastpathHit) {
+        const from = perEdit.some((e, j) => j < i && !e.fastpathHit) ? mark : 0;
+        console.error(`pass ${pass} edit ${i + 1}: fast path missed; log:`);
+        for (const m of logs.slice(from)) console.error(`  ${String(m).slice(0, 600)}`);
+      }
     }
     rec["edit_cycle"] = perEdit.map((e) => e.ms);
     rec["edit_cycle_median_ms"] = median(rec["edit_cycle"]);
