@@ -300,7 +300,7 @@ export async function delegateRun(repoRoot: string, opts: ExecuteRunOptions, d: 
   let queueDeadline: number | null = null;
   try {
     for (;;) {
-      let timeout = HEARTBEAT_TIMEOUT_MS;
+      let timeout = Number(process.env.IMPACT_SERVE_HEARTBEAT_TIMEOUT_MS) || HEARTBEAT_TIMEOUT_MS;
       if (queueDeadline !== null) timeout = Math.max(1, Math.min(timeout, queueDeadline - Date.now()));
       const m = await c.next(timeout);
       if (!m) {

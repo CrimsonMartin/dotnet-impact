@@ -15,7 +15,7 @@ import * as fs from "fs";
 import * as net from "net";
 import * as path from "path";
 import { recordCacheUse, releaseCacheUse } from "../cachePrune";
-import { executeRun, RunReport } from "../cliRun";
+import { executeRun, ExecuteRunOptions, RunReport } from "../cliRun";
 import { WarmCoverage } from "../coverageSession";
 import { HotPatcher } from "../hotpatch";
 import { acquireFileLock } from "../lock";
@@ -51,8 +51,14 @@ export interface DaemonOptions {
   /** Wire WarmCoverage like the extension does (unused by CLI runs today). */
   warmCoverage?: boolean;
   log?: (m: string) => void;
-  /** Don't install process signal handlers or call process.exit (tests). */
+  /** Don't install process signal handlers (tests embedding a daemon). */
   embedded?: boolean;
+  /** Test seam: replaces executeRun. */
+  executeImpl?: (runner: Runner, opts: ExecuteRunOptions) => Promise<RunReport>;
+  /** Test seam: false skips wiring sessions / hot patch (no dotnet needed). */
+  residents?: boolean;
+  /** Health-check cadence (repo still there, serve.json still ours); default 10 s. */
+  healthMs?: number;
 }
 
 interface Job {
@@ -140,9 +146,9 @@ export class ServeDaemon {
       throw e;
     }
     recordCacheUse(this.repoRoot);
-    this.ready = this.wireResidents();
+    if (this.opts.residents !== false) this.ready = this.wireResidents();
     this.armIdle();
-    this.watchdog = setInterval(() => this.checkHealth(), 10_000);
+    this.watchdog = setInterval(() => this.checkHealth(), this.opts.healthMs ?? 10_000);
     this.watchdog.unref();
     if (!this.opts.embedded) {
       for (const sig of ["SIGTERM", "SIGINT", "SIGHUP"] as const) {
@@ -339,7 +345,7 @@ export class ServeDaemon {
       });
       this.activeRunner = runner;
       coherence = this.coherence.attach(runner);
-      report = await executeRun(runner, {
+      report = await (this.opts.executeImpl ?? executeRun)(runner, {
         ...job.msg.opts,
         signal: job.abort.signal,
         onProgress: (line) => send({ type: "progress", line }),
