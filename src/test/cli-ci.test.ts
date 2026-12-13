@@ -147,15 +147,17 @@ test("affected --format rejects unknown values with usage (exit 2)", async () =>
   }
 });
 
-test("run: cold map soft-skips by default (#7 hook safety) but FAILS under --ci (#24)", async () => {
+test("run --no-build-map: cold map soft-skips by default (#7 hook safety) but FAILS under --ci (#24)", async () => {
   const root = scaffoldGitRepo();
   try {
-    const hook = await cli(root, "run", "src/Lib/A.cs");
+    // --no-build-map: what the generated hooks pass (without it the run
+    // builds the map first; cli-auto-map.test.ts).
+    const hook = await cli(root, "run", "--no-build-map", "src/Lib/A.cs");
     assert.equal(hook.code, 0, "hook safety: infrastructure never blocks a commit");
     assert.match(hook.stderr, /skipping/);
 
     // Exit 3 (not verified), distinct from 1 (tests failed): docs/cli.md.
-    const ci = await cli(root, "run", "--ci", "src/Lib/A.cs");
+    const ci = await cli(root, "run", "--ci", "--no-build-map", "src/Lib/A.cs");
     assert.equal(ci.code, 3, "a CI job must not green-light untested code on a cold map");
     assert.match(ci.stderr, /failing \(--ci\)/);
   } finally {

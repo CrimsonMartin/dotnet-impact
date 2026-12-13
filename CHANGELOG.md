@@ -2,9 +2,25 @@
 
 ## 0.6.0
 
+- `impact run` builds the impact map itself when the checkout has none (a
+  fresh clone or a new git worktree), seeding it from another checkout of
+  the same repository when possible, and then returns a real `passed`,
+  `failed` or `build-failed` instead of `not-verified`/`no-map`. The map
+  build happens once, under the shadow lock (a concurrent run waits for it
+  with `--wait-lock` and reuses the map), reports its progress on stderr,
+  counts against `--timeout` (a run cut off there is
+  `not-verified`/`timeout`, and the next run continues from what finished),
+  and also runs inside `impact serve`, whose map-build progress is relayed
+  live. The JSON report of such a run has a new optional `autoMap` field
+  (`action` `built` or `seeded`, `classes`, `durationMs`); `schema` stays 1.
+  `--no-build-map` or `IMPACT_NO_AUTO_MAP=1` keeps the old answer. The
+  hooks `impact init` generates (git hooks, lint-staged, pre-commit.com) and
+  `impact hook claude-code` pass `--no-build-map`, so a commit or an edit
+  never waits for a map build; re-run `impact init` to update existing hooks.
 - `impact run --daemon` / `IMPACT_DAEMON=1` no longer start a daemon for a
-  run that cannot use one (no impact map, nothing affected, no dotnet, no
-  commits); such runs finish in-process and leave nothing idling.
+  run that cannot use one (no impact map with the automatic map build off,
+  nothing affected, no dotnet, no commits); such runs finish in-process and
+  leave nothing idling.
 - The extension drops its warm testhosts and hot-patch state before a test
   run when another process (`impact serve`, a CLI run, `build-map`) held
   the shadow worktree since its previous run, so that run builds instead of

@@ -22,9 +22,11 @@ impact serve [--idle-minutes N]   # foreground (logs to stderr); Ctrl-C stops it
 Nothing starts a daemon unless you ask: `impact serve`, or
 `impact run --daemon` (or `IMPACT_DAEMON=1`), which starts one detached when
 none is running and the run needs one: a run decided before the shadow lock
-(no impact map, which also covers a repo with no .NET test projects; nothing
-affected; no dotnet; no commits) runs in-process and starts nothing, since a
-daemon would only sit idle. `--no-daemon` or `IMPACT_NO_DAEMON=1` makes a run ignore a
+(no impact map with the automatic map build off, or a repo with no .NET test
+projects; nothing affected; no dotnet; no commits) runs in-process and starts
+nothing, since a daemon would only sit idle. A run that builds a missing map
+first ([cli.md](cli.md#first-run-in-a-checkout-the-automatic-map-build)) does
+start one, and the map is built in the daemon. `--no-daemon` or `IMPACT_NO_DAEMON=1` makes a run ignore a
 running daemon. `impact affected` never uses the daemon: it only reads the
 map, which costs the same in either process.
 
@@ -64,7 +66,9 @@ daemon exits, by `--stop` or after 15 idle minutes.
 - **Protocol**: one JSON object per line, versioned (`protocol: 1`). The
   client sends `run` with the same options `executeRun` takes; the daemon
   answers `queued`/`started`, `progress` lines, `heartbeat`s every 5 s, and
-  `done` with the run report. `status`, `stop` and `cancel` complete it.
+  `done` with the run report. The client prints progress lines with the
+  report, except lines marked `live` (those of an automatic map build,
+  which can take minutes), which it prints as they arrive. `status`, `stop` and `cancel` complete it.
 - **The run is the CLI's run**: the daemon calls the same `executeRun`
   (src/core/cliRun.ts) on a fresh `Runner` per request, exactly the object an
   in-process run constructs (map, learned bindings and last failures read

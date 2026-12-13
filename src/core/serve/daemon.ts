@@ -353,7 +353,7 @@ export class ServeDaemon {
       report = await (this.opts.executeImpl ?? executeRun)(runner, {
         ...job.msg.opts,
         signal: job.abort.signal,
-        onProgress: (line) => send({ type: "progress", line }),
+        onProgress: (line, live) => send(live ? { type: "progress", line, live: true } : { type: "progress", line }),
       });
     } catch (e) {
       this.log(`serve: run failed: ${(e as Error).message}`);

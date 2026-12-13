@@ -8,7 +8,7 @@ not the whole suite, and says so in a JSON object the agent can act on.
 
 ```
 npm install -g dotnet-impact     # puts `impact` (and `dotnet-impact`) on PATH
-impact build-map                 # once per repo: builds the impact map
+impact build-map                 # optional: the first `impact run` builds the map itself
 ```
 
 Without a global install every command below also works as
@@ -47,7 +47,7 @@ What the agent should do with it:
 | 0 | `nothing-affected` | no test depends on the change | carry on |
 | 1 | `failed` | affected tests fail | fix what `failures` lists (`file`/`line` point at the test); change the test only when the behaviour change is intended |
 | 1 | `build-failed` | the code does not compile; no tests ran | fix `buildErrors` first |
-| 3 | `not-verified` | nothing was verified; `reason` says why | `no-map`: run `impact build-map` once. `lock-busy`: another run holds the shadow worktree, retry (or pass `--wait-lock`). `timeout`: retry with a larger `--timeout` or fewer files. Never report the change as tested |
+| 3 | `not-verified` | nothing was verified; `reason` says why | `no-map` (only with `--no-build-map`, or no test projects): run `impact build-map` once. `lock-busy`: another run holds the shadow worktree, retry (or pass `--wait-lock`). `timeout`: retry with a larger `--timeout` or fewer files. Never report the change as tested |
 | 2 | – | bad command line | fix the command |
 
 `--strict` (alias `--ci`) is what makes "not verified" a distinct exit 3.
@@ -63,6 +63,23 @@ Which files to pass:
 Selection is a bet on the impact map (see "Known blind spots" in the
 README). When a change is reflection- or configuration-driven, also run
 `dotnet test` on the project.
+
+### A new worktree
+
+Each checkout has its own cache, so the first `impact run` in a new git
+worktree finds no impact map. It builds one first (seeded from another
+checkout of the same repository when possible, [worktrees.md](worktrees.md))
+and then answers as usual: a real `passed`/`failed`/`build-failed`, with
+`"autoMap": {"action": "built" | "seeded", "classes": ..., "durationMs": ...}`
+in the report. That one run takes about a solution build plus test
+discovery longer (minutes on a large repository); its progress goes to
+stderr (`impact map [42s]: ...`), never to stdout. Give it a generous
+`--timeout`: if the budget runs out during the map build the result is
+`not-verified`/`timeout`, and the next run continues from what finished.
+Two runs started at once in the same worktree build the map once (the
+second waits up to `--wait-lock`). `--no-build-map` or
+`IMPACT_NO_AUTO_MAP=1` keeps the old answer (`not-verified`/`no-map`)
+instead.
 
 ## The daemon (`impact serve`)
 
@@ -118,7 +135,7 @@ writes two things:
 `impact hook claude-code` reads the hook input Claude Code writes to stdin
 and does nothing unless `tool_input.file_path` is a `.cs`, `.csproj`,
 `.props`, `.targets`, `.sln` or `.slnx` file. For those it runs
-`impact run <that file> --strict --format json --timeout <s> --wait-lock <s> --daemon`
+`impact run <that file> --strict --format json --timeout <s> --wait-lock <s> --daemon --no-build-map`
 and answers in the hook output format:
 
 - tests failed or the build broke: `{"decision": "block", "reason": "..."}`
@@ -126,6 +143,10 @@ and answers in the hook output format:
   which Claude Code places next to the edit's result;
 - tests passed or the edit could not be verified: one line of
   `hookSpecificOutput.additionalContext`, no block;
+- no impact map yet (a new worktree): the hook does not build it (it runs
+  with `--no-build-map`; a map build takes minutes, too long for a per-edit
+  hook). Its context line says so and tells the agent to run `impact run`
+  once, which builds the map; later edits are verified as usual;
 - nothing affected: no output.
 
 It always exits 0 when it has a result, because Claude Code only reads hook
@@ -178,6 +199,7 @@ Before finishing, run `impact run --strict --format json`.
 Exit 0: verified. Exit 1: fix `failures` / `buildErrors`. Exit 3 (`not-verified`):
 no tests ran — `no-map` → `impact build-map`; `lock-busy` → retry; `timeout` → retry
 with a larger `--timeout`. Never claim the change is tested on exit 3.
+The first run in a new worktree builds the impact map first (minutes on a large repo).
 ```
 
 ## Cost
@@ -185,7 +207,9 @@ with a larger `--timeout`. Never claim the change is tested on exit 3.
 Each `impact run` without a daemon is an incremental build of the affected
 projects plus a `dotnet test` of the affected classes in the shadow
 worktree: seconds to tens of seconds, depending on the solution. The first
-run on a repo (no map) costs a full build: do `impact build-map` up front.
+run in a checkout without a map also builds the map (a full solution build
+plus test discovery, less when seeded from another worktree); run
+`impact build-map` up front to pay that outside the agent's loop.
 With the daemon, a method-body edit is a hot patch into warm test hosts
 (about 0.4 s); edits the hot patcher refuses take the build path inside the
 daemon (seconds).

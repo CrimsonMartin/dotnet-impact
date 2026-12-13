@@ -11,6 +11,8 @@
 //     rebuilding the map, or reporting phantom changes before it is ready
 //   * a new git worktree of the fixture not being seeded from its cache, or
 //     building before it is ready, or a deleted worktree's cache surviving
+//   * the first `impact run` in a new worktree not building (or seeding) the
+//     map itself and returning a verified pass
 //
 // The only timing checks are ceilings an order of magnitude above what a
 // loaded CI runner measures: they catch "the warm path fell back to a build"
@@ -193,6 +195,45 @@ try {
           check(`${tag}: second save takes the fast path`, s.save_2_fastpath === true, s.save_2_timing ?? "");
         }
         if (nw[1]) check("new worktree 2: the deleted worktree 1's cache was swept", nw[1].orphans_swept >= 1, `${nw[1].orphans_swept}`);
+      }
+
+      // ---- the CLI in a new worktree: the first `impact run` builds the map itself ----
+      console.log("\n--- impact run in a new worktree (automatic map build) ---");
+      const wt = path.join(work, "fixture-cli-wt");
+      const git = (cwd, ...args) => spawnSync("git", args, { cwd, encoding: "utf8", env });
+      if (git(fixture, "worktree", "add", "-q", "--detach", wt, "HEAD").status === 0) {
+        const support = path.join(wt, "src", "Core", "Support.cs");
+        fs.writeFileSync(support, fs.readFileSync(support, "utf8").replace(/int n = x \+ \d+;/, "int n = x + 77;"));
+        const started = Date.now();
+        const run = spawnSync(
+          process.execPath,
+          [path.join(ext, "out", "cli.js"), "run", "--strict", "--format", "json", "--no-daemon", "src/Core/Support.cs"],
+          { cwd: wt, encoding: "utf8", env, timeout: STEP_TIMEOUT_MS, killSignal: "SIGKILL" }
+        );
+        const secs = ((Date.now() - started) / 1000).toFixed(1);
+        process.stderr.write(run.stderr ?? "");
+        const lines = (run.stdout ?? "").split("\n").filter(Boolean);
+        let report = null;
+        try {
+          report = lines.length === 1 ? JSON.parse(lines[0]) : null;
+        } catch {
+          /* checked below */
+        }
+        check("cli new worktree: stdout is one JSON report", report, (run.stdout ?? "").slice(0, 300));
+        check(
+          "cli new worktree: first run is verified (passed, exit 0), not no-map",
+          run.status === 0 && report?.status === "passed",
+          `exit ${run.status}, ${report?.status}${report?.reason ? `/${report.reason}` : ""}, ${secs}s`
+        );
+        check(
+          "cli new worktree: the run created the map (autoMap) and said so on stderr",
+          (report?.autoMap?.action === "built" || report?.autoMap?.action === "seeded") && /impact map \[\d+s\]: (built|seeded): /.test(run.stderr ?? ""),
+          JSON.stringify(report?.autoMap)
+        );
+        check("cli new worktree: seeded from the fixture's cache", /seeded from /.test(run.stderr ?? ""), "");
+        git(fixture, "worktree", "remove", "--force", wt);
+      } else {
+        check("cli new worktree: git worktree add", false);
       }
     }
 

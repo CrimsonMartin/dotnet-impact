@@ -30,12 +30,25 @@ const BOOL_FLAGS = new Set([
   "--stop",
   "--status",
   "--warm-coverage",
+  // run: keep the old no-map behaviour (no automatic map build)
+  "--no-build-map",
 ]);
 
 const COMMAND_FLAGS: Record<string, string[]> = {
   "build-map": ["--refresh", "--parallel", "--if-missing"],
   affected: ["--base", "--staged", "--format"],
-  run: ["--base", "--staged", "--ci", "--strict", "--format", "--timeout", "--wait-lock", "--daemon", "--no-daemon"],
+  run: [
+    "--base",
+    "--staged",
+    "--ci",
+    "--strict",
+    "--format",
+    "--timeout",
+    "--wait-lock",
+    "--daemon",
+    "--no-daemon",
+    "--no-build-map",
+  ],
   serve: ["--idle-minutes", "--detach", "--stop", "--status", "--warm-coverage"],
   status: [],
   doctor: ["--format"],

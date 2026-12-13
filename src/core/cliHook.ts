@@ -25,7 +25,9 @@ import * as path from "path";
  * process exists; the edited file is passed as the single positional
  * argument (never interpolated into a shell); the run is `--strict --format
  * json`, bounded by `--timeout`, and waits for a concurrent run's lock
- * instead of reporting it as busy.
+ * instead of reporting it as busy. It never builds a missing impact map
+ * (`--no-build-map`): a checkout's first map build is minutes of solution
+ * build and test discovery, not something to hide in a per-edit hook.
  *
  * Runs go through `impact serve` by default (`--daemon`: started on the
  * first edit, warm test hosts and hot patching afterwards, docs/serve.md),
@@ -114,7 +116,8 @@ export function hookOutputFor(report: HookRunReport, file: string): HookOutput |
     case "not-verified": {
       const hint =
         report.reason === "no-map"
-          ? " The repository has no impact map yet; `impact build-map` creates it."
+          ? " This checkout has no impact map yet and the hook does not build it (a one-time step of about a" +
+            " solution build plus test discovery); run `impact run` once (it builds the map) or `impact build-map`."
           : report.reason === "timeout"
             ? " The run hit the hook's time budget."
             : "";
@@ -181,6 +184,10 @@ export const spawnImpactRun: RunImpact = (file, opts) =>
       "--wait-lock",
       String(opts.timeoutS),
       opts.daemon === false ? "--no-daemon" : "--daemon",
+      // A checkout's first map build takes as long as a solution build plus
+      // test discovery: never inside a per-edit hook. The hook says how to
+      // create the map instead (hookOutputFor, no-map).
+      "--no-build-map",
     ];
     const child = spawn(process.execPath, args, { cwd: opts.cwd, stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";

@@ -65,19 +65,28 @@ const EXT_REGEX = `\\.(${HOOK_EXTENSIONS.map((e) => e.slice(1)).join("|")})$`;
 // content
 // ---------------------------------------------------------------------------
 
+/**
+ * Generated hooks never build a missing impact map (`impact run` does by
+ * default): a commit or push must not wait minutes for a checkout's first
+ * map build. Without a map they warn and let the operation through.
+ */
+const HOOK_RUN_FLAGS = "--no-build-map";
+
 export function gitHookScript(kind: GitHookKind, command: string): string {
   const run =
     kind === "pre-commit"
-      ? `${command} run --staged`
+      ? `${command} run --staged ${HOOK_RUN_FLAGS}`
       : // The default selection (auto-detected base...HEAD plus the dirty
         // tree) is what a push is about to publish.
-        `${command} run`;
+        `${command} run ${HOOK_RUN_FLAGS}`;
   return [
     "#!/bin/sh",
     HOOK_MARKER,
     `# Runs the .NET tests affected by this ${kind === "pre-commit" ? "commit" : "push"} (dotnet-impact).`,
     "# Infrastructure (no impact map yet, another run in progress) warns and lets",
-    "# the operation through; failing tests or a failed build stop it.",
+    "# the operation through; failing tests or a failed build stop it. The hook",
+    "# never builds a missing map (--no-build-map); `impact run` or",
+    "# `impact build-map` once does.",
     "# Skip once with --no-verify.",
     `exec ${run}`,
     "",
@@ -118,6 +127,9 @@ export function agentSnippet(command: string, flavor: "claude" | "generic"): str
     "  - exit 3, `not-verified`: no tests ran (`reason`: `no-map` → run",
     `    \`${command} build-map\` once; \`lock-busy\` → another run is active, retry; \`timeout\` → retry with`,
     "    a larger `--timeout` or fewer files). Do not report the change as tested.",
+    "  - The first `run` in a checkout without an impact map (a new worktree) builds the map first,",
+    "    seeded from another checkout when possible: once, about a solution build plus test discovery;",
+    "    progress goes to stderr and the report carries `autoMap`. Allow it a generous `--timeout`.",
     "  - exit 2: the command line was wrong.",
     "- Selection is a bet on the impact map: if a change is reflection- or config-driven, also run",
     "  `dotnet test` for the project before finishing.",
@@ -136,7 +148,7 @@ export function preCommitBlock(command: string, itemIndent: string): string {
     `${j}hooks:`,
     `${j}  - id: impact`,
     `${k}  name: impact (affected .NET tests)`,
-    `${k}  entry: ${command} run`,
+    `${k}  entry: ${command} run ${HOOK_RUN_FLAGS}`,
     `${k}  language: system`,
     `${k}  files: '${EXT_REGEX}'`,
     `${k}  pass_filenames: true`,
@@ -303,7 +315,7 @@ function detectIndent(json: string): number {
  * glob that already runs impact is kept.
  */
 export function mergeLintStaged(config: Record<string, unknown>, command: string): Record<string, unknown> {
-  const task = `${command} run`;
+  const task = `${command} run ${HOOK_RUN_FLAGS}`;
   const current = config[EXT_GLOB];
   if (current === undefined) return { ...config, [EXT_GLOB]: task };
   const list = Array.isArray(current) ? current : [current];

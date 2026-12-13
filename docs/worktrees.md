@@ -149,11 +149,18 @@ daily prune ([cache.md](cache.md)) still handles everything else.
 
 ## For agents using the CLI
 
-`impact run` skips (exit 0) while a checkout has no map, so a worktree's
-first command should be `impact build-map`: in a seeded worktree it builds
-with the seeded outputs and recomputes only what the diff requires. Two
-worktrees can run at the same time; each has its own shadow, lock and build
-outputs.
+The first `impact run` in a new worktree finds no map and creates one
+before it runs anything: it creates the shadow (seeding it from a sibling
+as described above, under the same switches), and unless the seeded map has
+no row left to recompute, it builds the map with the seeded outputs,
+recomputing only what the diff requires. Then it runs the affected tests and
+returns a real result; the report carries `autoMap` (`built` or `seeded`).
+Progress goes to stderr. `impact build-map` first still works and does the
+same work up front. `--no-build-map` (or `IMPACT_NO_AUTO_MAP=1`) restores
+the old behaviour (`not-verified`/`no-map`), and the hooks `impact init`
+generates use it ([cli.md](cli.md#first-run-in-a-checkout-the-automatic-map-build)).
+Two worktrees can run at the same time; each has its own shadow, lock and
+build outputs.
 
 ## Hard-linked copy-local outputs (not enabled)
 
