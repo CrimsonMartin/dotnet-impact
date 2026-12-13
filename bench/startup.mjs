@@ -42,6 +42,15 @@
 //                   worktree has to follow it)
 //   touch-fixture   a non-code content file (.xml/.json/.txt) inside a test
 //                   project got a new mtime
+//   new-worktree    a brand-new checkout of a repo Impact already knows
+//                   (what an AI agent does for every task): before each
+//                   session a fresh `git worktree add` of HEAD is made next
+//                   to --root and the session runs there; --root's own cache
+//                   is the sibling it may seed from (siblings.ts). The
+//                   previous session's worktree is removed first, so its
+//                   cache is an orphan the next session sweeps. Reports the
+//                   new cache's disk use ("cache_mb"). --no-seed measures the
+//                   same with seeding off (IMPACT_SEED=0).
 //   session-edit    the everyday reopen: in the PREVIOUS session the user
 //                   edited a test file in each of the two largest test
 //                   projects and saved (the shadow was rebuilt, as a save
@@ -99,12 +108,13 @@ const startupRun = argv.includes("--startup-run");
 const authoritative = argv.includes("--authoritative");
 const scenario = get("--scenario", "warm");
 const editOverride = get("--edit", null);
-const SCENARIOS = ["warm", "cold", "edit-test", "edit-src", "commit", "touch-fixture", "session-edit"];
+const SCENARIOS = ["warm", "cold", "edit-test", "edit-src", "commit", "touch-fixture", "session-edit", "new-worktree"];
+if (argv.includes("--no-seed")) process.env.IMPACT_SEED = "0";
 if (!root || !SCENARIOS.includes(scenario)) {
   console.error(
     "usage: node bench/startup.mjs --root <fixtureDir> [--ext <repoDir>] [--label L] [--runs N]\n" +
       `         [--scenario ${SCENARIOS.join("|")}] [--edit <repo-relative file>]\n` +
-      "         [--startup-run] [--authoritative] [--no-saves] [--out file]\n" +
+      "         [--startup-run] [--authoritative] [--no-saves] [--no-seed] [--out file]\n" +
       "         [--warm-start] [--warm-max-hosts N] [--reuse] [--pause ms] [--trace]\n" +
       "         [--edit-file rel --edit-regex re --replace text]"
   );
@@ -116,6 +126,8 @@ const { Runner } = await load("runner.js");
 const { HotPatcher } = await load("hotpatch.js");
 const { SessionRunner } = await load("vstestSession.js");
 const { cacheDirFor, toRepoRelative } = await load("util.js");
+const cachePrune = await load("cachePrune.js");
+const siblings = await load("siblings.js").catch(() => null);
 const { testProjects, buildProjectGraph, projectForFile } = await load("projects.js");
 const { classOf } = await load("discover.js");
 const locate = await load("locate.js");
@@ -234,7 +246,7 @@ function pickTargets() {
   return cs.length ? [rel(middle(cs))] : [];
 }
 
-const mutating = scenario !== "warm" && scenario !== "cold";
+const mutating = scenario !== "warm" && scenario !== "cold" && scenario !== "new-worktree";
 const targets = mutating ? pickTargets() : [];
 if (mutating && targets.length === 0) {
   console.error(`scenario ${scenario}: no suitable file found under ${root}; pass --edit <file>`);
@@ -245,9 +257,42 @@ const originals = new Map(
 );
 const gitIn = (args) => execFileSync("git", args, { cwd: root, stdio: ["ignore", "pipe", "pipe"] }).toString();
 
+/** The checkout a session runs in: --root, or the fresh worktree of new-worktree. */
+let sessionRoot = root;
+let previousWorktree = null;
+function dropPreviousWorktree() {
+  if (!previousWorktree) return;
+  cachePrune.releaseCacheUse(previousWorktree);
+  try {
+    gitIn(["worktree", "remove", "--force", previousWorktree]);
+  } catch {
+    fs.rmSync(previousWorktree, { recursive: true, force: true });
+    try {
+      gitIn(["worktree", "prune"]);
+    } catch {
+      /* ignore */
+    }
+  }
+  previousWorktree = null;
+}
+
 /** Apply the scenario's out-of-session change before session `n`. */
 async function mutate(n) {
   if (scenario === "warm") return;
+  if (scenario === "new-worktree") {
+    // --root is a checkout in use (cache owner recorded, as its host does).
+    if (n === 1) cachePrune.recordCacheUse(root);
+    // The agent finished its last task and deleted that worktree: its cache
+    // is now an orphan (swept by the next prepare()).
+    dropPreviousWorktree();
+    const wt = path.join(path.dirname(root), `${path.basename(root)}-wt-${process.pid}-${n}`);
+    gitIn(["worktree", "add", "-q", "--detach", wt, "HEAD"]);
+    previousWorktree = wt;
+    sessionRoot = wt;
+    // What the extension and the CLI do on open: owner + in-use marker.
+    cachePrune.recordCacheUse(wt);
+    return;
+  }
   if (scenario === "cold") {
     fs.rmSync(cacheDirFor(root), { recursive: true, force: true });
     try {
@@ -295,14 +340,14 @@ if (targets.length > 0) {
   console.log(`scenario ${scenario}: ${targets.length} file(s) under ${tops}/ change before each session`);
 }
 
-const supportFile = path.join(root, editRel);
+const supportFile = () => path.join(sessionRoot, editRel);
 const supportRel = editRel;
 let literal = 1000 + Math.floor(Math.random() * 100000);
 const setLiteral = (k) => {
-  const before = fs.readFileSync(supportFile, "utf8");
+  const before = fs.readFileSync(supportFile(), "utf8");
   const after = before.replace(editRegex, editReplace.replace("%N", String(k)));
   if (after === before) throw new Error(`--edit-regex matched nothing (or changed nothing) in ${editRel}`);
-  fs.writeFileSync(supportFile, after);
+  fs.writeFileSync(supportFile(), after);
 };
 
 /**
@@ -367,17 +412,17 @@ for (let n = 1; n <= runs; n++) {
   await mutate(n);
   try {
     rec.ctor = (await timed(() => {
-      runner = new Runner(root);
+      runner = new Runner(sessionRoot);
       runner.logSink = log;
     })).ms;
-    hot = new HotPatcher(root, path.join(ext, "helper-deltas"), path.join(ext, "helper-hotpatch"), log);
+    hot = new HotPatcher(sessionRoot, path.join(ext, "helper-deltas"), path.join(ext, "helper-hotpatch"), log);
     rec.hot_init = (await timed(() => hot.prepareRunsettings())).ms;
     runner.hotpatch = hot;
     // dotnetImpact.reusePreviousBuild: hot-patch the first save instead of building.
     if (argv.includes("--reuse")) runner.reusePreviousBuild = true;
-    runner.sessions = new SessionRunner(root, path.join(ext, "helper"), log, hot.runsettingsFile);
+    runner.sessions = new SessionRunner(sessionRoot, path.join(ext, "helper"), log, hot.runsettingsFile);
 
-    rec.tree_cache = (await timed(() => buildTree(runner, cachedDiscovery(root)))).ms;
+    rec.tree_cache = (await timed(() => buildTree(runner, cachedDiscovery(sessionRoot)))).ms;
     rec.prepare = (await timed(() => runner.prepare())).ms;
     // The extension lists changed projects from build metadata (fast) and
     // confirms through the test framework in the background ("confirm").
@@ -408,6 +453,16 @@ for (let n = 1; n <= runs; n++) {
     rec.changed_while_closed = changes.value.length;
     rec.ready_ms =
       rec.ctor + rec.hot_init + rec.tree_cache + rec.prepare + rec.discoverAll + rec.tree_final + rec.buildMap + rec.startup_changes;
+    if (scenario === "new-worktree") {
+      rec.cache_mb_ready = Math.round((await cachePrune.diskUsage(cacheDirFor(sessionRoot))) / 1024 / 1024);
+      const seeded = logs.find((m) => m.startsWith("seeded from"));
+      rec.seeded = seeded ? seeded.replace(/^seeded from [^:]*:/, "seeded:").slice(0, 300) : "not seeded";
+      console.log(`  ${rec.seeded}`);
+      const swept = logs.filter((m) => m.startsWith("cache: removed"));
+      rec.orphans_swept = swept.length;
+      for (const m of logs.filter((l) => l.startsWith("seed:"))) console.log(`  ${m.slice(0, 200)}`);
+      if (swept.length) console.log(`  orphan sweep: ${swept.length} cache(s) removed`);
+    }
     const readySpawns = spawnsSince(spawnMark);
     rec.spawns.ready = countSpawns(readySpawns);
     rec.ready_dotnet_spawns = describeSpawns(readySpawns.filter((e) => e.kind === "dotnet"));
@@ -507,6 +562,9 @@ for (let n = 1; n <= runs; n++) {
     try { runner?.staticMapper?.dispose?.(); } catch { /* gone */ }
     try { hot?.dispose(); } catch { /* gone */ }
   }
+  if (scenario === "new-worktree") {
+    rec.cache_mb = Math.round((await cachePrune.diskUsage(cacheDirFor(sessionRoot))) / 1024 / 1024);
+  }
   sessions.push(rec);
   const flat = Object.fromEntries(
     Object.entries(rec).filter(([, v]) => typeof v === "number").map(([k, v]) => [k, Math.round(v)])
@@ -522,11 +580,20 @@ for (let n = 1; n <= runs; n++) {
 }
 
 restore();
+if (scenario === "new-worktree") {
+  dropPreviousWorktree();
+  cachePrune.releaseCacheUse(root);
+  // The last worktree's cache is an orphan now; sweep it like the next
+  // agent's start would.
+  if (siblings) await siblings.sweepOrphanSiblings(root).catch(() => undefined);
+  else fs.rmSync(cacheDirFor(sessionRoot), { recursive: true, force: true });
+}
 
-const PHASES = ["ctor", "hot_init", "tree_cache", "prepare", "discoverAll", "tree_final", "buildMap", "startup_changes", "ready_ms", "startup_run", "verified_ms", "confirm", "warm", "save_1", "save_2"];
+const PHASES = ["ctor", "hot_init", "tree_cache", "prepare", "discoverAll", "tree_final", "buildMap", "startup_changes", "ready_ms", "startup_run", "verified_ms", "confirm", "warm", "save_1", "save_2", "cache_mb_ready", "cache_mb"];
 // Session 1 may still be paying for whatever ran before the bench; a cold
-// session never does (its cache was just deleted), so every cold one counts.
-const steady = sessions.length > 1 && scenario !== "cold" ? sessions.slice(1) : sessions;
+// session never does (its cache was just deleted), so every cold one counts;
+// so does every new-worktree one (each runs in a checkout it has never seen).
+const steady = sessions.length > 1 && scenario !== "cold" && scenario !== "new-worktree" ? sessions.slice(1) : sessions;
 const summary = {};
 for (const k of PHASES) {
   const xs = steady.map((s) => s[k]).filter((v) => typeof v === "number");

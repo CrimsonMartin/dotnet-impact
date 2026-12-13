@@ -7,6 +7,8 @@
 //   * an unchanged tree triggering a build or a static-map recompute
 //   * a warm reopen (nothing changed while closed) starting a dotnet process,
 //     rebuilding the map, or reporting phantom changes before it is ready
+//   * a new git worktree of the fixture not being seeded from its cache, or
+//     building before it is ready, or a deleted worktree's cache surviving
 //
 // The only timing checks are ceilings an order of magnitude above what a
 // loaded CI runner measures: they catch "the warm path fell back to a build"
@@ -97,7 +99,8 @@ const median = (xs) => {
 
 const benchOut = path.join(outDir, "bench.json");
 const startupOut = path.join(outDir, "startup.json");
-for (const f of [benchOut, startupOut]) fs.rmSync(f, { force: true });
+const newWorktreeOut = path.join(outDir, "new-worktree.json");
+for (const f of [benchOut, startupOut, newWorktreeOut]) fs.rmSync(f, { force: true });
 
 try {
   if (step("scaffold (small)", "scaffold.mjs", [fixture, "small"])) {
@@ -163,6 +166,30 @@ try {
       if (steady.length) {
         const ready = Math.round(median(steady.map((s) => s.ready_ms)));
         check(`warm reopen ready (median) within ${BUDGET.ready_ms} ms`, ready < BUDGET.ready_ms, `${ready} ms`);
+      }
+
+      // ---- new worktrees of the same repo: seeded from the fixture's cache ----
+      const reference = all[0];
+      if (step("startup.mjs --scenario new-worktree", "startup.mjs", ["--root", fixture, "--ext", ext, "--label", "smoke", "--scenario", "new-worktree", "--runs", "2", "--out", newWorktreeOut])) {
+        const nw = readJson(newWorktreeOut)?.sessions ?? [];
+        check("new-worktree: two sessions", nw.length === 2, `${nw.length}`);
+        for (const s of nw) {
+          const tag = `new worktree ${s.session}`;
+          check(`${tag}: seeded (map, discovery, build outputs)`, /^seeded: map \d+ classes.*discovery \d+ projects.*build outputs/.test(s.seeded ?? ""), s.seeded ?? "");
+          // The fixture's own checkout ends bench.mjs/startup.mjs with an
+          // uncommitted edit every test class reads: those seeded rows are
+          // widened and ask for one map build (with seeded build outputs).
+          // Without such rows a new worktree is ready without building.
+          if (s.unmapped === 0) {
+            check(`${tag}: ready without a build (one restore at most)`, (s.spawns?.ready?.dotnet ?? 99) <= 1, (s.ready_dotnet_spawns ?? []).join("; "));
+          } else {
+            check(`${tag}: widened seeded rows get their map build`, s.buildMap > 0, `unmapped=${s.unmapped}`);
+          }
+          check(`${tag}: same tree as the sibling`, reference && s.tree_items === reference.tree_items, `${s.tree_items} vs ${reference?.tree_items}`);
+          check(`${tag}: both saves pass, same tests`, s.save_1_ok === true && s.save_2_ok === true && s.tests_per_save === reference?.tests_per_save, `save_1=${s.save_1_ok} save_2=${s.save_2_ok} tests=${s.tests_per_save}`);
+          check(`${tag}: second save takes the fast path`, s.save_2_fastpath === true, s.save_2_timing ?? "");
+        }
+        if (nw[1]) check("new worktree 2: the deleted worktree 1's cache was swept", nw[1].orphans_swept >= 1, `${nw[1].orphans_swept}`);
       }
     }
   }
