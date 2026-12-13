@@ -224,7 +224,8 @@
     "test": "npm run compile && node scripts/run-tests.mjs",
     "bench:smoke": "npm run compile && node bench/smoke.mjs",
     "clean:test-caches": "node scripts/clean-test-caches.mjs",
-    "vscode:prepublish": "npm run compile"
+    "vscode:prepublish": "npm run compile",
+    "build:npm": "npm run compile && node scripts/build-npm.mjs"
   },
   "dependencies": {
     "fast-xml-parser": "^5.12.0"
