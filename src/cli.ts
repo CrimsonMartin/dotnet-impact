@@ -37,6 +37,7 @@ import { runCacheCommand } from "./core/cacheCli";
 import { recordCacheUse, releaseCacheUse } from "./core/cachePrune";
 import { cliChangedFiles } from "./core/changeset";
 import { parseCliArgs, validateCommandArgs } from "./core/cliArgs";
+import { executeRun } from "./core/cliRun";
 import { acquireShadowLock } from "./core/lock";
 import { Runner } from "./core/runner";
 import { git } from "./core/util";
@@ -170,51 +171,39 @@ async function main(): Promise<number> {
       // In --ci mode the same conditions FAIL the job instead — a pipeline
       // that silently skips its tests green-lights untested code (#24).
       const ci = parsed.flags.has("--ci");
-      if (runner.map.classCount === 0) {
-        console.error(
-          "no impact map yet — run `impact build-map` first;" + (ci ? " failing (--ci)" : " skipping")
-        );
+      const report = await executeRun(runner, {
+        files: parsed.files,
+        cwd: process.cwd(),
+        base,
+        staged,
+        onProgress: (line) => console.log(line),
+      });
+      if (report.status === "not-verified") {
+        if (report.reason === "internal-error") throw new Error(report.detail);
+        const what =
+          report.reason === "no-map"
+            ? "no impact map yet — run `impact build-map` first;"
+            : report.reason === "lock-busy"
+              ? "another impact process holds the shadow worktree —"
+              : `${report.detail} —`;
+        console.error(`${what} ${ci ? "failing (--ci)" : "skipping"}`);
         return ci ? 1 : 0;
       }
-      const release = await acquireShadowLock(repoRoot);
-      if (!release) {
-        console.error(
-          "another impact process holds the shadow worktree — " + (ci ? "failing (--ci)" : "skipped")
-        );
-        return ci ? 1 : 0;
-      }
-      try {
-        await runner.prepare();
-        const changed = await selectFiles();
-        if (changed.length === 0) {
-          console.log("no changes detected; nothing to run");
-          return 0;
-        }
-        const affected = runner.computeAffected(changed);
-        if (affected.classes.length === 0 && affected.fallbackProjects.length === 0) {
-          console.log("no tests affected by this change");
-          return 0;
-        }
+      if (report.status === "nothing-affected") {
         console.log(
-          `running ${affected.classes.length} mapped test classes` +
-            (affected.fallbackProjects.length
-              ? ` + ${affected.fallbackProjects.length} full project(s) (unmapped files)`
-              : "")
+          report.changedFiles.length === 0 ? "no changes detected; nothing to run" : "no tests affected by this change"
         );
-        const result = await runner.runAffected(affected);
-        const failed = result.outcomes.filter((o) => !o.passed && !o.skipped);
-        const skipped = result.outcomes.filter((o) => o.skipped);
-        for (const f of failed) console.error(`FAIL ${f.method}\n  ${f.message ?? ""}`);
-        console.log(
-          `${result.outcomes.length - failed.length - skipped.length}/${result.outcomes.length} passed` +
-            (skipped.length ? `, ${skipped.length} skipped` : "") +
-            (result.ok ? "" : " — FAILED")
-        );
-        if (!result.ok && result.outcomes.length === 0) console.error(result.output);
-        return result.ok ? 0 : 1;
-      } finally {
-        release();
+        return 0;
       }
+      for (const f of report.failures) console.error(`FAIL ${f.test}\n  ${f.message}`);
+      const total = report.summary.passed + report.summary.failed + report.summary.skipped;
+      console.log(
+        `${report.summary.passed}/${total} passed` +
+          (report.summary.skipped ? `, ${report.summary.skipped} skipped` : "") +
+          (report.status === "passed" ? "" : " — FAILED")
+      );
+      if (report.detail) console.error(report.detail);
+      return report.status === "passed" ? 0 : 1;
     }
     case "status": {
       console.log(`impact map: ${runner.map.classCount} test classes mapped`);
