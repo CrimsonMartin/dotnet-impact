@@ -94,6 +94,8 @@ impact run [file ...]             # run affected tests; exit 1 on failure
 impact run --staged               # pre-commit mode (index only)
 impact run --base <ref>           # everything the branch changed
 impact status                     # map size and learned bindings
+impact serve --detach             # per-repo daemon: later runs hot-patch warm testhosts (docs/serve.md)
+impact serve --status | --stop    # daemon pid, resident memory / stop it (idle exit after 15 min)
 ```
 
 With no files and no `--base`/`--staged`, `affected` and `run` use the dirty

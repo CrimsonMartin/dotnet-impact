@@ -5,6 +5,8 @@
 //   * either bench erroring out, or an edit / save that does not pass
 //   * fast-path hits dropping (every steady edit must be hot-patched)
 //   * an unchanged tree triggering a build or a static-map recompute
+//   * steady `impact run` calls through `impact serve` missing the fast path
+//     (bench/cli.mjs: a fresh CLI process per call, like an agent)
 //   * a warm reopen (nothing changed while closed) starting a dotnet process,
 //     rebuilding the map, or reporting phantom changes before it is ready
 //
