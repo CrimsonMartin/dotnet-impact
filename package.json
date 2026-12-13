@@ -171,7 +171,7 @@
           "type": "number",
           "default": 20,
           "minimum": 0,
-          "description": "Size budget for all caches together, in GB. When exceeded, the least recently used repositories lose their rebuildable parts first; the repository you have open is never touched. 0 disables."
+          "description": "Size budget for all caches together, in GB. When exceeded, the least recently used repositories lose their rebuildable parts first; the repository you have open and any used within the last 7 days are never touched. 0 disables."
         },
         "dotnetImpact.maxParallelCoverageRuns": {
           "type": "number",

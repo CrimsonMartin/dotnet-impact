@@ -56,6 +56,11 @@ const BUILD_STATE_FILES = ["binlogs.json", "build-stamp.json", "own-stamps.json"
 const LEARNED_STATE = ["impact-map.json", "learned-bindings.json", "discovery-cache.json"];
 /** Budget eviction ignores caches with less rebuildable content than this. */
 const BUDGET_MIN_EVICT_BYTES = 1024 * 1024;
+/**
+ * Budget eviction never touches a cache used within this many days: a repo in
+ * regular use must not lose its shadow because other caches grew.
+ */
+export const BUDGET_PROTECT_DAYS = 7;
 
 export const DEFAULT_STALE_DAYS = 30;
 export const DEFAULT_REMOVE_AFTER_DAYS = 180;
@@ -504,7 +509,13 @@ export function planPrune(
     // Caches with next to nothing rebuildable cannot help; evicting them in
     // LRU order would only churn dozens of tiny directories.
     const lru = caches
-      .filter((c) => !c.current && !planned.has(c) && c.heavyBytes >= BUDGET_MIN_EVICT_BYTES)
+      .filter(
+        (c) =>
+          !c.current &&
+          !planned.has(c) &&
+          c.heavyBytes >= BUDGET_MIN_EVICT_BYTES &&
+          now - c.lastUsedMs >= BUDGET_PROTECT_DAYS * DAY_MS
+      )
       .sort((a, b) => a.lastUsedMs - b.lastUsedMs);
     for (const c of lru) {
       if (total <= budget) break;

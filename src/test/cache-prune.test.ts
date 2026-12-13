@@ -253,9 +253,13 @@ test("size budget: least recently used repos lose their heavy parts first; the c
   const repos = [scaffoldRepo(), scaffoldRepo(), scaffoldRepo(), scaffoldRepo()];
   // repos[0] is the oldest AND the current repo; then 1 (older), 2, 3 (newest).
   repos.forEach((r, i) => {
-    own(r, t0 - (10 - i) * DAY);
+    own(r, t0 - (20 - i) * DAY);
     fillCache(r, MB);
   });
+  // Used 6 days ago: inside the protection window, so never evicted for the budget.
+  const recent = scaffoldRepo();
+  own(recent, t0 - 6 * DAY);
+  fillCache(recent, MB);
   const opts = { currentRepo: repos[0], now: t0 };
   const { caches } = await scanCaches(opts);
   const total = caches.reduce((n, c) => n + c.sizeBytes, 0);
@@ -277,7 +281,14 @@ test("size budget: least recently used repos lose their heavy parts first; the c
     assert.ok(!fs.existsSync(path.join(cacheDirFor(r), "coverage-warm")));
     assert.ok(fs.existsSync(path.join(cacheDirFor(r), "impact-map.json")), "learned state survives eviction");
   }
-  for (const r of repos) fs.rmSync(cacheDirFor(r), { recursive: true, force: true });
+  assert.ok(
+    fs.existsSync(path.join(cacheDirFor(recent), "coverage-warm", "bin", "abc", "A.dll")),
+    "recently used repo keeps its heavy parts even though the total is still over budget"
+  );
+  // One day later it is past the window and goes like any other.
+  const later = (await pruneCaches({ ...opts, now: t0 + DAY, maxSizeBytes: 1 }))!;
+  assert.deepEqual(later.actions.map((a) => [a.cache.dir, a.reason]), [[cacheDirFor(recent), "budget"]]);
+  for (const r of [...repos, recent]) fs.rmSync(cacheDirFor(r), { recursive: true, force: true });
 });
 
 test("current repo is never evicted, even orphan-shaped or ancient", async () => {
