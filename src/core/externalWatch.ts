@@ -15,9 +15,15 @@
  *    map + fallback machinery already produces a sane run for any set size,
  *    and a whole-repo batch naturally approaches a full run.
  *
+ * Which files count is not decided here: noteChange asks editKinds.ts
+ * shouldRunFor, the decision the save handler and the agent hooks share.
+ *
  * Pure logic — no vscode imports — so every decision here is unit-testable;
  * the extension wires the watcher, the dirty check, and executeRun around it.
  */
+
+import * as path from "path";
+import { EditFilterDeps, shouldRunFor } from "./editKinds";
 
 export type ChangeVerdict = "queued" | "not-source" | "recent-save" | "dirty-editor";
 
@@ -30,6 +36,12 @@ export interface ExternalBatcherOpts {
   isDirtyInEditor: (fileAbs: string) => boolean;
   /** Receives each flushed burst as one changed-files set (absolute paths). */
   onBatch: (filesAbs: string[]) => void;
+  /**
+   * File system lookups of the run decision (editKinds.ts shouldRunFor, the
+   * one the editor's save handler and the agent hooks use). Test seam; the
+   * extension passes cached lookups.
+   */
+  filterDeps?: EditFilterDeps;
   /** Test seams. */
   now?: () => number;
   schedule?: (fn: () => void, ms: number) => () => void;
@@ -68,7 +80,10 @@ export class ExternalChangeBatcher {
 
   /** Filesystem event (create/change/delete). Returns the decision, for logs and tests. */
   noteChange(fileAbs: string): ChangeVerdict {
-    if (!isWatchableSource(fileAbs)) return "not-source";
+    // Same decision as a save and as the agent hooks: build output (bin/obj,
+    // which builds rewrite constantly), node_modules, .git, content outside
+    // a .NET project or in dot directories never queue.
+    if (!shouldRunFor(fileAbs, this.opts.filterDeps)) return "not-source";
     const saved = this.savedAt.get(fileAbs);
     if (saved !== undefined && this.now() - saved <= this.opts.saveDedupMs()) return "recent-save";
     if (this.opts.isDirtyInEditor(fileAbs)) return "dirty-editor";
@@ -97,12 +112,12 @@ export class ExternalChangeBatcher {
 }
 
 /**
- * Source files worth reacting to: the extensions the run pipeline handles,
- * excluding build output and VCS internals that watcher globs can't reliably
- * exclude on their own.
+ * Repo-relative changed files (the startup check, #33) that start a run:
+ * the same decision as saves, watcher events and the agent hooks
+ * (editKinds.ts shouldRunFor). The startup digest also fingerprints files
+ * no run reacts to (txt, md, sql, yaml fixtures); those alone must not
+ * start a run, just as their save does not.
  */
-export function isWatchableSource(fileAbs: string): boolean {
-  if (!/\.(cs|razor|cshtml)$/i.test(fileAbs)) return false;
-  const segments = fileAbs.split(/[\\/]+/).map((s) => s.toLowerCase());
-  return !segments.some((s) => s === "bin" || s === "obj" || s === ".git" || s === "node_modules");
+export function startupTriggers(repoRoot: string, relFiles: string[], deps?: EditFilterDeps): string[] {
+  return relFiles.filter((f) => shouldRunFor(path.resolve(repoRoot, f), deps));
 }

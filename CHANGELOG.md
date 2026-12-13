@@ -3,6 +3,9 @@
 ## Unreleased
 
 - The Claude Code hook (`impact hook claude-code`) and the pi extension now also run the affected tests after an edit to a `.razor`, `.cshtml`, `.resx`, `.config`, `.json` or `.xml` file inside a .NET project, the file kinds `impact run` already handled with a project-level fallback; before, such edits ran no tests at all. Files of these kinds outside every project, under `bin/`, `obj/`, `node_modules/` or a dot directory (`.claude/`, `.vscode/`, ...), and JavaScript toolchain files (`package.json`, `tsconfig.json`, ...) start no run, so they produce no message, including in a checkout without an impact map. The generated lint-staged and pre-commit.com filters (`impact init`) are unchanged.
+- The VS Code extension now decides which saved or changed files run tests with the same code as the Claude Code hook and the pi extension. Saving, or changing on disk outside the editor, a `.csproj`, `.props`, `.targets`, `.sln`, `.slnx`, `.resx`, `.config`, `.json` or `.xml` file now runs the affected tests like a `.cs`, `.razor` or `.cshtml` file already did, under the same rules: content files only inside a .NET project, nothing under `bin/`, `obj/`, `node_modules/`, `.git/`, `packages/` or `.vs/`, no content in dot directories, no JavaScript toolchain json. Changes made while VS Code was closed that no save would run for (`.txt`, `.md`, `.sql`, `.yaml` files in a project) no longer start a run at startup.
+- The Claude Code hook no longer runs for a C#, MSBuild or solution file outside every git repository or outside every .NET project and solution (it used to start a run that reported not verified or nothing affected); the pi extension already skipped those. Files under `packages/` or `.vs/` no longer start a run from either.
+- pi extension: the no-map note now says "edits are not being tested" instead of "C# edits are not being tested".
 
 ## 0.6.2
 

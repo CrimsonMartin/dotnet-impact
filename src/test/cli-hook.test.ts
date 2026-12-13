@@ -30,6 +30,13 @@ const payload = (file: string, extra: Record<string, unknown> = {}) =>
     ...extra,
   });
 
+/** A /repo checkout whose src/ holds .NET projects (the run decision's file system lookups, faked). */
+const repo = {
+  repoRootOf: (f: string) => (f.startsWith("/repo/") ? "/repo" : undefined),
+  underProject: (f: string) => f.startsWith("/repo/src/"),
+  inProject: (f: string) => f.startsWith("/repo/src/"),
+};
+
 const report = (r: Partial<HookRunReport>): HookRunReport => ({
   schema: 1,
   status: "passed",
@@ -64,10 +71,11 @@ test("the hook reacts to every kind the runner's project fallback handles (one s
   assert.ok(!FALLBACK_FILE_RE.test("/r/S.sln"), "solutions are not a fallback input; the hook still runs for them");
 });
 
-test("project content runs only inside a .NET project; code as before; build output, node_modules and dot dirs never", () => {
+test("project content runs only inside a .NET project; code under a project or solution; build output, node_modules and dot dirs never", () => {
   const deps = {
     repoRootOf: (f: string) => (f.startsWith("/r/") ? "/r" : f.startsWith("/home/u/.claude/worktrees/w/") ? "/home/u/.claude/worktrees/w" : undefined),
     inProject: (f: string) => f.includes("/src/"),
+    underProject: (f: string) => !f.startsWith("/r/web/"),
   };
   assert.ok(shouldRunFor("/r/src/Web/appsettings.json", deps));
   assert.ok(shouldRunFor("/r/src/Web/Pages/Index.cshtml", deps));
@@ -81,8 +89,8 @@ test("project content runs only inside a .NET project; code as before; build out
   assert.ok(!shouldRunFor("/r/src/Web/obj/project.assets.json", deps));
   assert.ok(!shouldRunFor("/r/src/.claude/settings.json", deps), "dot directories");
   assert.ok(!shouldRunFor("/r/src/Web/.vscode/launch.json", deps));
-  assert.ok(shouldRunFor("/r/web/site.cs", deps), "code needs no project check, as before");
-  assert.ok(shouldRunFor("/elsewhere/A.cs", deps), "code outside a repository still runs (and reports not verified)");
+  assert.ok(!shouldRunFor("/r/web/site.cs", deps), "code outside every .NET project and solution");
+  assert.ok(!shouldRunFor("/elsewhere/A.cs", deps), "code outside a repository");
   assert.ok(!shouldRunFor("/r/src/obj/Gen.cs", deps), "build output");
   assert.ok(shouldRunFor("/r/.build/Tools.cs", deps), "code in a dot directory keeps running, as before");
   assert.equal(editKind("/home/u/bin/repo/src/Web/appsettings.json", "/home/u/bin/repo"), "content", "bin above the root does not count");
@@ -150,11 +158,11 @@ test("the edited file is passed as the single positional, with the time budget",
     seen.push({ file, ...opts });
     return report({ status: "nothing-affected", summary: { passed: 0, failed: 0, skipped: 0, durationMs: 5 } });
   };
-  const res = await claudeCodeHook(payload("src/Lib/A.cs"), { runImpact, timeoutS: 90 });
+  const res = await claudeCodeHook(payload("src/Lib/A.cs"), { ...repo, runImpact, timeoutS: 90 });
   assert.equal(res.code, 0);
   assert.equal(res.stdout, "", "nothing affected: nothing to tell the agent");
   assert.deepEqual(seen, [{ file: path.resolve("/repo", "src/Lib/A.cs"), timeoutS: 90, cwd: path.resolve("/repo", "src/Lib"), daemon: true }]);
-  await claudeCodeHook(payload("src/Lib/A.cs"), { runImpact, timeoutS: 90, daemon: false });
+  await claudeCodeHook(payload("src/Lib/A.cs"), { ...repo, runImpact, timeoutS: 90, daemon: false });
   assert.equal(seen[1].daemon, false, "--no-daemon reaches the run");
 });
 
@@ -167,7 +175,7 @@ test("failures block with a compact summary next to the tool result", async () =
       { test: "Lib.Tests.ATests.Subtracts", class: "Lib.Tests.ATests", message: "boom" },
     ],
   });
-  const res = await claudeCodeHook(payload("/repo/src/Lib/A.cs"), { runImpact: async () => r });
+  const res = await claudeCodeHook(payload("/repo/src/Lib/A.cs"), { ...repo, runImpact: async () => r });
   assert.equal(res.code, 0, "JSON output is only read on exit 0");
   const out = JSON.parse(res.stdout);
   assert.equal(out.decision, "block");
@@ -216,9 +224,13 @@ test("impact hook claude-code as a process: irrelevant file is a silent exit 0, 
 });
 
 test("impact hook claude-code as a process: a run that cannot verify reports it without blocking", () => {
-  // A .cs file outside any git repository: the run cannot happen.
+  // A .cs file of a project in a repository without commits or an impact
+  // map: the run cannot happen (a file outside every repository or project
+  // starts no run at all).
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "impact-hook-"));
   try {
+    spawnSync("git", ["init", "-q", dir]);
+    fs.writeFileSync(path.join(dir, "A.csproj"), "<Project />");
     const file = path.join(dir, "A.cs");
     fs.writeFileSync(file, "class A {}");
     const res = spawnSync(process.execPath, [CLI, "hook", "claude-code", "--timeout", "30", "--no-daemon"], {

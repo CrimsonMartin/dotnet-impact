@@ -1,6 +1,6 @@
 import { spawn } from "child_process";
 import * as path from "path";
-import { EDIT_EXTENSIONS, editKind, findRepoRoot, inDotnetProject } from "./editKinds";
+import { EDIT_EXTENSIONS, EditFilterDeps, editKind, shouldRunFor } from "./editKinds";
 
 /**
  * `impact hook claude-code`: a Claude Code PostToolUse hook in one command.
@@ -22,9 +22,9 @@ import { EDIT_EXTENSIONS, editKind, findRepoRoot, inDotnetProject } from "./edit
  * mistaken by the agent for a test result.
  *
  * Fast and safe by construction: anything that is not a C# source, an
- * MSBuild or solution file, or project content inside a .NET project
- * (editKinds.ts: the file kinds the runner's project fallback handles)
- * returns before a Runner, a git call or a dotnet process exists; the
+ * MSBuild or solution file under a .NET project or solution, or project
+ * content inside a .NET project (editKinds.ts shouldRunFor, the decision
+ * the pi and VS Code extensions share) returns before a Runner, a git call or a dotnet process exists; the
  * edited file is passed as the single positional argument (never
  * interpolated into a shell); the run is `--strict --format json`, bounded by `--timeout`, and waits for a concurrent run's lock
  * instead of reporting it as busy. It never builds a missing impact map
@@ -87,29 +87,12 @@ export function isRelevantFile(file: string): boolean {
   return editKind(file) !== undefined;
 }
 
-export interface EditFilterDeps {
-  repoRootOf?: (file: string) => string | undefined;
-  inProject?: (file: string, root: string) => boolean;
-}
-
 /**
- * Whether an edit to `abs` should start a run. Code (C#, MSBuild, solution
- * files) always does, as before. Project content (json, xml, config, resx,
- * razor, cshtml) only inside a git repository and under a .NET project
- * file, which is the runner's own rule for such files: anything else would
- * either come back nothing-affected or, in a checkout without an impact
- * map, put the no-map note on every package.json or settings edit.
- * Build output, node_modules, dot directories (.claude, .vscode, .github)
- * and JavaScript toolchain json never do.
+ * Whether an edit should start a run: the decision the pi extension and the
+ * VS Code extension share (editKinds.ts editTarget).
  */
-export function shouldRunFor(abs: string, deps: EditFilterDeps = {}): boolean {
-  if (!isRelevantFile(abs)) return false;
-  const root = (deps.repoRootOf ?? findRepoRoot)(abs);
-  const kind = editKind(abs, root);
-  if (kind === "code") return true;
-  if (kind !== "content" || !root) return false;
-  return (deps.inProject ?? inDotnetProject)(abs, root);
-}
+export { shouldRunFor };
+export type { EditFilterDeps };
 
 const MAX_LISTED = 15;
 const MAX_REASON_CHARS = 6000;

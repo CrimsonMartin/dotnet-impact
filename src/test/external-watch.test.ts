@@ -1,12 +1,25 @@
 import * as assert from "node:assert/strict";
 import { test } from "node:test";
-import { ExternalChangeBatcher, isWatchableSource } from "../core/externalWatch";
+import { EditFilterDeps } from "../core/editKinds";
+import { ExternalChangeBatcher, startupTriggers } from "../core/externalWatch";
 
 /**
  * #10 pure-logic surface: the batching, gating, and de-dup decisions behind
  * external-change run triggers, driven with a manual clock and scheduler so
  * every timing rule is deterministic.
  */
+
+/**
+ * The run decision's file system lookups (editKinds.ts shouldRunFor), faked:
+ * /repo and C:\\repo are git work trees; everything under src/ belongs to a
+ * project, the repo root holds the solution.
+ */
+const fakeFs: EditFilterDeps = {
+  repoRootOf: (f) => (f.startsWith("/repo/") ? "/repo" : f.startsWith("C:\\repo\\") ? "C:\\repo" : undefined),
+  underProject: () => true,
+  inProject: (f) => /[\\/]src[\\/]/i.test(f),
+  cacheRoot: () => "/home/u/.impact",
+};
 
 /** Manual scheduler: timers fire only when advance() crosses their deadline. */
 function harness(over: Partial<{ debounceMs: number; saveDedupMs: number; dirty: Set<string> }> = {}) {
@@ -19,6 +32,7 @@ function harness(over: Partial<{ debounceMs: number; saveDedupMs: number; dirty:
     debounceMs: () => over.debounceMs ?? 1000,
     saveDedupMs: () => over.saveDedupMs ?? 3000,
     isDirtyInEditor: (f) => dirty.has(f),
+    filterDeps: fakeFs,
     onBatch: (files) => batches.push([...files].sort()),
     now: () => clock,
     schedule: (fn, ms) => {
@@ -101,11 +115,78 @@ test("dispose cancels a pending flush; nothing fires afterwards", () => {
   assert.deepEqual(batches, []);
 });
 
-test("isWatchableSource: extension gate is case-insensitive, exclusion is by whole path segment", () => {
-  assert.equal(isWatchableSource("/r/A.CS"), true);
-  assert.equal(isWatchableSource("/r/binary/A.cs"), true, "'binary' is not the 'bin' segment");
-  assert.equal(isWatchableSource("/r/objects/A.cs"), true, "'objects' is not the 'obj' segment");
-  assert.equal(isWatchableSource("/r/bin/A.cs"), false);
-  assert.equal(isWatchableSource("/r/node_modules/x/A.cs"), false);
-  assert.equal(isWatchableSource("/r/A.csproj"), false);
+test("watcher events go through the shared run decision: kinds, ignore rules, content only inside a project", () => {
+  const { batcher } = harness();
+  const verdict = (f: string) => batcher.noteChange(f);
+  assert.equal(verdict("/repo/src/A.CS"), "queued", "extension gate is case-insensitive");
+  assert.equal(verdict("/repo/src/binary/A.cs"), "queued", "'binary' is not the 'bin' segment");
+  assert.equal(verdict("/repo/src/objects/A.cs"), "queued", "'objects' is not the 'obj' segment");
+  for (const f of ["src/Lib/Lib.csproj", "Directory.Build.props", "src/Lib/x.targets", "S.sln", "S.slnx"])
+    assert.equal(verdict(`/repo/${f}`), "queued", f);
+  for (const f of ["appsettings.json", "App.config", "Strings.resx", "data.xml", "I.razor", "V.cshtml"])
+    assert.equal(verdict(`/repo/src/Web/${f}`), "queued", f);
+  assert.equal(verdict("/repo/docs/openapi.json"), "not-source", "content outside every project");
+  assert.equal(verdict("/repo/src/Web/package.json"), "not-source", "JavaScript toolchain json");
+  assert.equal(verdict("/repo/src/Web/ClientApp/tsconfig.app.json"), "not-source");
+  assert.equal(verdict("/repo/src/.vscode/settings.json"), "not-source", "content in a dot directory");
+  assert.equal(verdict("/repo/src/Web/node_modules/x/y.json"), "not-source");
+  assert.equal(verdict("/repo/packages/Foo.1.0/build/Foo.targets"), "not-source", "NuGet packages folder");
+  assert.equal(verdict("/repo/src/.vs/x.cs"), "not-source");
+  assert.equal(verdict("/elsewhere/A.cs"), "not-source", "outside any repository");
+});
+
+test("build output churn (a build rewriting obj/ and bin/) never queues a run", () => {
+  const { batcher, batches, advance } = harness();
+  for (const f of [
+    "/repo/src/Lib/obj/project.assets.json",
+    "/repo/src/Lib/obj/Lib.csproj.nuget.g.props",
+    "/repo/src/Lib/obj/Lib.csproj.nuget.g.targets",
+    "/repo/src/Lib/obj/Debug/net8.0/Lib.AssemblyInfo.cs",
+    "/repo/src/Lib/obj/Debug/net8.0/Lib.GlobalUsings.g.cs",
+    "/repo/src/Lib/bin/Debug/net8.0/Lib.deps.json",
+    "/repo/src/Lib/bin/Debug/net8.0/Lib.runtimeconfig.json",
+    "/repo/src/Lib/bin/Debug/net8.0/Lib.xml",
+    "/repo/src/Lib/bin/Debug/net8.0/appsettings.json",
+    "/repo/src/Lib/BIN/Release/x.config",
+  ]) {
+    assert.equal(batcher.noteChange(f), "not-source", f);
+  }
+  advance(5000);
+  assert.deepEqual(batches, []);
+});
+
+test("impact's own shadow worktrees (git work trees under the cache root) never queue", () => {
+  const shadow = "/home/u/.impact/repo-0123456789ab/shadow";
+  // A shadow is a git worktree: its own root, with projects under it.
+  const deps: EditFilterDeps = { ...fakeFs, repoRootOf: (f) => (f.startsWith(shadow) ? shadow : undefined) };
+  const b = new ExternalChangeBatcher({
+    debounceMs: () => 1000,
+    saveDedupMs: () => 3000,
+    isDirtyInEditor: () => false,
+    onBatch: () => undefined,
+    filterDeps: deps,
+    schedule: () => () => undefined,
+  });
+  assert.equal(b.noteChange(`${shadow}/src/Lib/A.cs`), "not-source");
+  assert.equal(b.noteChange(`${shadow}/src/Web/appsettings.json`), "not-source");
+  assert.equal(b.noteChange(`${shadow}/.impact-runsettings.xml`), "not-source");
+});
+
+test("startup changes use the same decision: fixtures no save would run for are dropped", () => {
+  const changed = [
+    "src/Lib/A.cs",
+    "src/Lib/Lib.csproj",
+    "src/Web/appsettings.json",
+    "src/Web/Pages/Index.cshtml",
+    "src/Lib/Fixtures/data.txt",
+    "src/Lib/README.md",
+    "src/Lib/schema.sql",
+    "src/Web/package.json",
+  ];
+  assert.deepEqual(startupTriggers("/repo", changed, fakeFs), [
+    "src/Lib/A.cs",
+    "src/Lib/Lib.csproj",
+    "src/Web/appsettings.json",
+    "src/Web/Pages/Index.cshtml",
+  ]);
 });
