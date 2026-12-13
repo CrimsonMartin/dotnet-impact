@@ -101,6 +101,12 @@ test("npm package: packs the CLI only and runs from the installed tarball", { ti
     const status2 = await impact(["status"]);
     assert.equal(status2.code, 0, status2.stderr);
 
+    // init from the package pins the installed version in the CI workflow.
+    const initDry = await impact(["init", "--claude-code", "--ci", "github", "--dry-run"]);
+    assert.equal(initDry.code, 0, initDry.stdout + initDry.stderr);
+    assert.match(initDry.stdout, /npm install -g dotnet-impact@0\.0\.0-test/);
+    assert.ok(!fs.existsSync(path.join(fixture, "CLAUDE.md")), "--dry-run wrote CLAUDE.md");
+
     const built = await impact(["build-map"]);
     assert.equal(built.code, 0, built.stderr);
     assert.match(built.stdout, /mapped \d+ test classes; 0 failures/);

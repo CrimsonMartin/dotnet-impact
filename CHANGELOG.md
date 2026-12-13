@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+- The CLI is published to npm as `dotnet-impact` (`npm install -g
+  dotnet-impact` puts `impact` and `dotnet-impact` on PATH; `npx
+  dotnet-impact` works without installing), so agents, hooks and CI no
+  longer need the extension or a checkout. The release workflow publishes
+  it on version tags when an npm token or trusted publishing is configured.
+- `impact init` sets a repository up for hooks and agents: `--git-hook
+  pre-commit|pre-push`, `--lint-staged`, `--pre-commit-config`,
+  `--claude-code` (a PostToolUse hook in `.claude/settings.json` plus a
+  `CLAUDE.md` section), `--agents-md` and `--ci github`. It merges into
+  existing files, is safe to re-run, shows a diff for every change and
+  leaves files it cannot merge alone unless given `--force`; `--dry-run`
+  writes nothing.
+- `impact hook claude-code`: the Claude Code hook itself. It runs the tests
+  affected by each edited C# or project file and reports failures and build
+  errors back to the agent next to the edit.
+- New guides: `docs/agents.md` and `docs/hooks.md`; `docs/ci.md` installs
+  the CLI from npm.
+- The VSIX no longer ships the benchmarks and docs (1.83 MB → 629 KB).
+
 ## 0.5.0
 
 - Faster startup when reopening a repo. Test projects whose sources changed

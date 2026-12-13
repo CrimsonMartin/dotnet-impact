@@ -86,6 +86,9 @@ and a small local build of the helper services. After that, saves are fast.
 
 The same engine ships as a CLI for hooks and coding agents:
 
+Install: `npm install -g dotnet-impact` (or run it as `npx dotnet-impact <command>`).
+Guides: [AI agents](docs/agents.md) · [git hooks](docs/hooks.md) · [CI](docs/ci.md).
+
 ```
 impact build-map                  # build or refresh the map (background/overnight)
 impact build-map --if-missing     # no-op when a map already exists (CI warmer)
