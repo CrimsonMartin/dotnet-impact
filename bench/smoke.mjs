@@ -50,6 +50,9 @@ const BUDGET = {
   edit_cycle_ms: 4_000,
 };
 
+/** Per-step limit; the whole smoke takes about 2 minutes locally. */
+const STEP_TIMEOUT_MS = 12 * 60 * 1000;
+
 if (!fs.existsSync(path.join(ext, "out/core/runner.js"))) {
   console.error("smoke: out/ is missing. Run `npm run compile` first (or use `npm run bench:smoke`).");
   process.exit(2);
@@ -67,9 +70,16 @@ const check = (name, ok, detail = "") => {
 function step(title, script, args) {
   console.log(`\n--- ${title} ---`);
   const started = Date.now();
-  const res = spawnSync(process.execPath, [path.join(here, script), ...args], { stdio: "inherit", env });
+  // A hung bench must fail here with a message, not at the CI job timeout.
+  const res = spawnSync(process.execPath, [path.join(here, script), ...args], {
+    stdio: "inherit",
+    env,
+    timeout: STEP_TIMEOUT_MS,
+    killSignal: "SIGKILL",
+  });
   const secs = ((Date.now() - started) / 1000).toFixed(1);
-  check(`${script} exits cleanly`, res.status === 0, res.status === 0 ? `${secs}s` : `exit ${res.status ?? res.signal}`);
+  const why = res.error?.code === "ETIMEDOUT" ? `no exit after ${STEP_TIMEOUT_MS / 60000} min, killed` : `exit ${res.status ?? res.signal}`;
+  check(`${script} exits cleanly`, res.status === 0, res.status === 0 ? `${secs}s` : why);
   return res.status === 0;
 }
 const readJson = (file) => {
