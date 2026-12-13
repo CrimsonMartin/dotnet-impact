@@ -2,8 +2,9 @@ import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
 import * as vscode from "vscode";
-import { classOf } from "./core/discover";
-import { locateClasses, locateMethod, locateMethods, SourceLocation, stripNesting } from "./core/locate";
+import { locateMethod, SourceLocation } from "./core/locate";
+import { LocateCache } from "./core/locateCache";
+import { buildTreeModel, locateCacheFor } from "./core/treeModel";
 import { testProjects } from "./core/projects";
 import { KnownResult, pruneKnownResults, replayEvents } from "./core/replay";
 import { AffectedSet, DiagnosticsEvent, Runner, TestOutcome } from "./core/runner";
@@ -74,7 +75,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       context.asAbsolutePath("helper-hotpatch"),
       (m) => output.appendLine(m)
     );
-    void hot
+    hotReady = hot
       .prepareRunsettings()
       .catch((e) => {
         output.appendLine(`hot-patch: init error: ${String(e)}`);
@@ -159,8 +160,12 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   controller = vscode.tests.createTestController("dotnetImpact", "Impact (affected tests)");
   context.subscriptions.push(controller, statusBar, output);
 
+  locations = locateCacheFor(repoRoot);
   populateTreeFromCache();
-  void eagerDiscover().then(runStartupChanges); // discover first: the run needs the tree
+  // Discover first (the run needs the tree); the framework listing confirms last.
+  void eagerDiscover()
+    .then(runStartupChanges)
+    .then(() => kickConfirm());
 
   // When C# Dev Kit is present it registers its own test controller over the
   // same projects; staying a default profile there would make the Testing
@@ -313,8 +318,18 @@ function totalBuildErrors(): number {
 
 // ---------- tree population ----------
 
+/** Per-project methods the tree currently shows (last discovery, patched by confirmations). */
+let lastDiscovered: Record<string, string[]> = {};
+/** Class/method source locations, persisted across sessions (core/locateCache). */
+let locations: LocateCache | undefined;
+/** Resolves once hot-patch/session setup has settled (immediately when disabled). */
+let hotReady: Promise<void> = Promise.resolve();
+/** Startup phase timings (ms), for the one-line summary in the output channel. */
+const startupTimings: Record<string, number> = {};
+
 /** Instant tree from the previous session's discovery, so the panel is never empty. */
 function populateTreeFromCache(): void {
+  const started = Date.now();
   const cached: Record<string, string[]> = {};
   try {
     const raw = JSON.parse(
@@ -330,7 +345,8 @@ function populateTreeFromCache(): void {
   } catch {
     /* first session */
   }
-  rebuildTree(cached);
+  renderTree(cached);
+  startupTimings.cachedTree = Date.now() - started;
 }
 
 /**
@@ -356,35 +372,71 @@ async function runStartupChanges(): Promise<void> {
   }
 }
 
-/** Discover all test classes (freshness-skipped, parallel) and refresh the tree. */
+/**
+ * Startup, staged: the tree is already on screen from the cache; this syncs
+ * the shadow, re-lists the test projects whose sources changed (from build
+ * metadata — the framework's own listing confirms in the background, see
+ * kickConfirm), and patches the tree in place. Each stage shows in the status
+ * bar and the whole thing leaves one `startup:` timing line in the output.
+ */
 async function eagerDiscover(): Promise<void> {
   if (!runner || !controller) return;
+  const started = Date.now();
   try {
-    updateStatus("discovering tests…", true);
+    // A build during discovery should leave hot-patch baselines behind, so
+    // the first save can use them: let the patcher attach first.
+    updateStatus("starting…", true);
+    await hotReady;
+    startupTimings.sessions = Date.now() - started;
+    const fast = vscode.workspace.getConfiguration("dotnetImpact").get<boolean>("fastDiscovery", true);
+    let relisted = 0;
     // Background work: don't camp on the lock if a CLI hook holds it — the
     // tree stays on its cache and discovery re-runs on the next trigger.
     const discovered = await withShadowLock(runner.repoRoot, { waitMs: 120_000 }, async () => {
+      updateStatus("syncing shadow worktree…", true);
+      let mark = Date.now();
       await runner!.prepare();
-      return runner!.discoverAll({
+      startupTimings.prepare = Date.now() - mark;
+      updateStatus("checking test projects…", true);
+      mark = Date.now();
+      const found = await runner!.discoverAll({
+        fast,
         parallel: discoveryParallel(),
-        onPhase: (m) => updateStatus(m, true),
+        onPhase: (m) => {
+          const changed = /^discovering tests in (\d+)\//.exec(m);
+          if (changed) relisted = Number(changed[1]);
+          updateStatus(m, true);
+        },
       });
+      startupTimings.discover = Date.now() - mark;
+      return found;
     }).then((r) => r?.value);
     if (!discovered) {
       updateStatus("shadow busy (another impact process); discovery skipped");
       return;
     }
-    rebuildTree(discovered);
+    let mark = Date.now();
+    renderTree(discovered);
+    startupTimings.tree = Date.now() - mark;
     const methodCount = Object.values(discovered).reduce((n, m) => n + m.length, 0);
+    const projectCount = Object.keys(discovered).length;
     updateStatus(`${methodCount} tests in ${classOwners.size} classes`);
 
     // Auto-build the map for any classes it doesn't cover yet.
     const cfg = vscode.workspace.getConfiguration("dotnetImpact");
-    const unmapped = [...classOwners.keys()].filter((c) => !runner!.map.has(c));
+    const unmapped = runner.unmappedClasses(discovered);
+    const t = startupTimings;
+    output.appendLine(
+      `startup: ready in ${Date.now() - started}ms — ` +
+        `cached-tree=${t.cachedTree ?? 0}ms sessions=${t.sessions}ms prepare=${t.prepare}ms ` +
+        `discover=${t.discover}ms (${relisted}/${projectCount} projects re-listed` +
+        `${relisted > 0 ? (fast ? ", from build metadata" : ", by the test framework") : ""}) ` +
+        `tree=${t.tree}ms; ${methodCount} tests, ${classOwners.size} classes, ${unmapped.length} unmapped`
+    );
     if (cfg.get<boolean>("autoBuildMap", true) && unmapped.length > 0) {
       output.appendLine(`auto-building impact map for ${unmapped.length} unmapped test classes`);
       // Pass this discovery along so pruning sees vstest's class naming too.
-      void buildMapWithProgress(vscode.ProgressLocation.Window, discovered);
+      void buildMapWithProgress(vscode.ProgressLocation.Window, discovered).then(() => kickConfirm());
     }
   } catch (e) {
     updateStatus("discovery error");
@@ -392,68 +444,129 @@ async function eagerDiscover(): Promise<void> {
   }
 }
 
+let confirming = false;
+let confirmAbort: AbortController | undefined;
+
 /**
- * (Re)build project + class + method items, attaching source locations from
- * the real repo. Discovery lists full method FQNs, so every class's dropdown
- * is populated up front — no run needed to see the methods.
+ * Second half of fast discovery, in the background: have the test framework
+ * list every project whose tree came from build metadata, and reconcile. A
+ * run preempts it (the rows stay unconfirmed and the next kick retries);
+ * differences are logged and patched into the tree.
  */
-function rebuildTree(discovered: Record<string, string[]>): void {
+async function kickConfirm(): Promise<void> {
+  if (!runner || confirming || mapBuilding || activeRun) return;
+  if (!runner.hasUnconfirmedDiscovery()) return;
+  confirming = true;
+  const abort = (confirmAbort = new AbortController());
+  const before = statusBar.text;
+  try {
+    const locked = await withShadowLock(runner.repoRoot, { signal: abort.signal, waitMs: 10_000 }, async () => {
+      await runner!.prepare();
+      return runner!.confirmDiscovery({
+        parallel: discoveryParallel(),
+        signal: abort.signal,
+        onPhase: (m) => updateStatus(m, true),
+      });
+    });
+    const res = locked?.value;
+    if (res) {
+      const differing = Object.keys(res.differences).length;
+      if (differing > 0) {
+        renderTree({ ...lastDiscovered, ...res.methods });
+        output.appendLine(
+          `discovery: test framework listing corrected ${differing} project(s); tree updated`
+        );
+      }
+      const methodCount = Object.values(lastDiscovered).reduce((n, m) => n + m.length, 0);
+      updateStatus(`${methodCount} tests in ${classOwners.size} classes`);
+    } else if (statusBar.text !== before) {
+      statusBar.text = before;
+    }
+  } catch (e) {
+    output.appendLine(`discovery confirmation error: ${String(e)}`);
+  } finally {
+    confirming = false;
+  }
+}
+
+/**
+ * Bring the Test Explorer in line with `discovered`, in place: items that are
+ * still there keep their identity (and with it their last result, expansion
+ * and selection); only what appeared, moved to another file, or vanished is
+ * touched. The panel is never blanked while discovery runs. Discovery lists
+ * full method FQNs, so every class's dropdown is populated up front — no run
+ * needed to see the methods.
+ */
+function renderTree(discovered: Record<string, string[]>): void {
   if (!runner || !controller) return;
-  const graph = runner.projectGraph();
+  const ctl = controller;
+  lastDiscovered = discovered;
+  const model = buildTreeModel(runner, discovered, locations);
+  locations?.save();
+
+  /** Make `coll` hold exactly `nodes`; returns each node's item. */
+  const sync = <T extends { id: string; label: string }>(
+    coll: vscode.TestItemCollection,
+    nodes: T[],
+    fileOf: (n: T) => string | undefined,
+    lineOf: (n: T) => number | undefined
+  ): vscode.TestItem[] => {
+    const wanted = new Set(nodes.map((n) => n.id));
+    const gone: string[] = [];
+    coll.forEach((item) => {
+      if (!wanted.has(item.id)) gone.push(item.id);
+    });
+    for (const id of gone) coll.delete(id);
+    return nodes.map((n) => {
+      const file = fileOf(n);
+      let item = coll.get(n.id);
+      // A TestItem's uri is fixed at creation: a class that moved files is a new item.
+      if (item && item.uri?.fsPath !== file) {
+        coll.delete(n.id);
+        item = undefined;
+      }
+      if (!item) {
+        item = ctl.createTestItem(n.id, n.label, file ? vscode.Uri.file(file) : undefined);
+        coll.add(item);
+      } else if (item.label !== n.label) {
+        item.label = n.label;
+      }
+      const line = lineOf(n);
+      const range = line !== undefined ? new vscode.Range(line, 0, line, 0) : undefined;
+      if (item.range?.start.line !== range?.start.line) item.range = range;
+      return item;
+    });
+  };
+
   classOwners.clear();
   classLocations.clear();
-  controller.items.replace([]);
-
-  for (const p of testProjects(graph)) {
-    const rel = toRepoRelative(runner.repoRoot, p.csproj);
-    const projItem = controller.createTestItem(p.csproj, p.name, vscode.Uri.file(p.csproj));
-    controller.items.add(projItem);
-
-    // Group discovered method FQNs under their classes.
-    const methodsByClass = new Map<string, string[]>();
-    for (const m of discovered[rel] ?? []) {
-      const cls = classOf(m);
-      if (!cls) continue;
-      if (!methodsByClass.has(cls)) methodsByClass.set(cls, []);
-      methodsByClass.get(cls)!.push(m);
-    }
-
-    const locations = locateClasses(p.dir);
-    const classes = new Set<string>([
-      ...methodsByClass.keys(),
-      ...runner.map.classes().filter((c) => runner!.map.entry(c)?.csproj === rel),
-    ]);
-    for (const cls of [...classes].sort()) {
-      classOwners.set(cls, rel);
-      const loc = locations.get(cls) ?? locations.get(stripNesting(cls));
-      const item = controller.createTestItem(
-        cls,
-        cls.split(".").pop() ?? cls,
-        loc ? vscode.Uri.file(loc.file) : undefined
+  const projectItems = sync(
+    ctl.items,
+    model.projects,
+    (p) => p.id,
+    () => undefined
+  );
+  model.projects.forEach((project, pi) => {
+    const classItems = sync(
+      projectItems[pi].children,
+      project.classes,
+      (c) => c.file,
+      (c) => c.line
+    );
+    project.classes.forEach((cls, ci) => {
+      classOwners.set(cls.id, project.rel);
+      if (cls.file !== undefined && cls.line !== undefined) {
+        classLocations.set(cls.id, { file: cls.file, line: cls.line });
+      }
+      classItems[ci].canResolveChildren = false; // children are added eagerly
+      sync(
+        classItems[ci].children,
+        cls.methods,
+        () => cls.file,
+        (m) => m.line
       );
-      if (loc) {
-        classLocations.set(cls, loc);
-        item.range = new vscode.Range(loc.line, 0, loc.line, 0);
-      }
-      item.canResolveChildren = false; // children are added eagerly below
-      projItem.children.add(item);
-
-      // Pre-populate method children (one file read locates them all).
-      const methods = (methodsByClass.get(cls) ?? []).sort();
-      const names = methods.map((m) => m.slice(cls.length + 1) || m);
-      const lines = loc ? locateMethods(loc.file, names) : new Map<string, number>();
-      for (let i = 0; i < methods.length; i++) {
-        const child = controller.createTestItem(
-          methods[i],
-          names[i],
-          loc ? vscode.Uri.file(loc.file) : undefined
-        );
-        const line = lines.get(names[i]);
-        if (line !== undefined) child.range = new vscode.Range(line, 0, line, 0);
-        item.children.add(child);
-      }
-    }
-  }
+    });
+  });
 
   // Forget results for methods that just left the tree, or replay re-reports
   // deleted tests at their last state after every subset run (#17).
@@ -500,6 +613,7 @@ async function executeRun(
 
   // Preempt background work: pause map refresh, supersede the in-flight run.
   refreshAbort?.abort();
+  confirmAbort?.abort();
   if (activeRun) {
     activeRun.ctrl.abort();
     // Carry the superseded run's files into this one so its tests still run.
@@ -520,6 +634,8 @@ async function executeRun(
   })();
   await runChain;
   if (activeRun === mine) activeRun = undefined;
+  // Idle again: resume confirming metadata-listed projects, if any are left.
+  if (!activeRun) void kickConfirm();
 }
 
 async function doRun(
@@ -617,6 +733,7 @@ async function coverageRunHandler(
 ): Promise<void> {
   if (!runner || !controller) return;
   refreshAbort?.abort();
+  confirmAbort?.abort();
   activeRun?.ctrl.abort();
   const ctrl = new AbortController();
   token.onCancellationRequested(() => ctrl.abort());
@@ -630,6 +747,8 @@ async function coverageRunHandler(
   })();
   await runChain;
   if (activeRun === mine) activeRun = undefined;
+  // Idle again: resume confirming metadata-listed projects, if any are left.
+  if (!activeRun) void kickConfirm();
 }
 
 async function doCoverageRun(request: vscode.TestRunRequest, signal: AbortSignal): Promise<void> {

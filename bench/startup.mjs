@@ -13,6 +13,10 @@
 //   tree_final       tree rebuilt from the discovery result
 //   buildMap         only when discovery reports classes the map lacks
 //   startup_changes  out-of-session change digest (#33)
+//   confirm          background, after ready: the test framework's listing of
+//                    projects that were listed from build metadata
+//                    (--authoritative: discovery waits for the framework
+//                    listing instead, as before fast discovery)
 //   warm             startup warm-up (when the runner has one): test hosts +
 //                    hot-patch baselines readied in the background
 //   save_1 / save_2  edit Core.Support.Do -> prepare -> computeAffected ->
@@ -69,6 +73,7 @@ const runs = Number(get("--runs", "4"));
 const out = get("--out", null);
 const noSaves = argv.includes("--no-saves");
 const startupRun = argv.includes("--startup-run");
+const authoritative = argv.includes("--authoritative");
 const scenario = get("--scenario", "warm");
 const editOverride = get("--edit", null);
 const SCENARIOS = ["warm", "cold", "edit-test", "edit-src", "commit", "touch-fixture"];
@@ -76,7 +81,7 @@ if (!root || !SCENARIOS.includes(scenario)) {
   console.error(
     "usage: node bench/startup.mjs --root <fixtureDir> [--ext <repoDir>] [--label L] [--runs N]\n" +
       `         [--scenario ${SCENARIOS.join("|")}] [--edit <repo-relative file>]\n` +
-      "         [--startup-run] [--no-saves] [--out file]"
+      "         [--startup-run] [--authoritative] [--no-saves] [--out file]"
   );
   process.exit(2);
 }
@@ -274,7 +279,9 @@ for (let n = 1; n <= runs; n++) {
 
     rec.tree_cache = (await timed(() => buildTree(runner, cachedDiscovery(root)))).ms;
     rec.prepare = (await timed(() => runner.prepare())).ms;
-    const disc = await timed(() => runner.discoverAll({}));
+    // The extension lists changed projects from build metadata (fast) and
+    // confirms through the test framework in the background ("confirm").
+    const disc = await timed(() => runner.discoverAll({ fast: !authoritative }));
     rec.discoverAll = disc.ms;
     const tree = await timed(() => buildTree(runner, disc.value));
     rec.tree_final = tree.ms;
@@ -282,7 +289,10 @@ for (let n = 1; n <= runs; n++) {
 
     const owners = new Set();
     for (const methods of Object.values(disc.value)) for (const m of methods) owners.add(classOf(m));
-    const unmapped = [...owners].filter((c) => c && !runner.map.has(c));
+    const unmapped =
+      typeof runner.unmappedClasses === "function"
+        ? runner.unmappedClasses(disc.value)
+        : [...owners].filter((c) => c && !runner.map.has(c));
     rec.unmapped = unmapped.length;
     // extension.ts buildMapWithProgress: prepare() again, then the map.
     rec.buildMap =
@@ -314,6 +324,21 @@ for (let n = 1; n <= runs; n++) {
       rec.startup_run_ok = run.value.ok;
       rec.startup_run_timing = logs.slice(mark).find((m) => m.startsWith("timing:")) ?? "";
       rec.verified_ms = rec.ready_ms + rec.startup_run;
+    }
+
+    if (typeof runner.confirmDiscovery === "function") {
+      // Background, after ready: the framework's listing of metadata-listed projects.
+      const mark = logs.length;
+      const confirm = await timed(async () => {
+        await runner.prepare();
+        return runner.confirmDiscovery({});
+      });
+      if (confirm.value) {
+        rec.confirm = confirm.ms;
+        rec.confirm_projects = Object.keys(confirm.value.methods).length;
+        rec.confirm_differing = Object.keys(confirm.value.differences).length;
+      }
+      for (const m of logs.slice(mark)) if (m.startsWith("discovery:")) console.log(`  ${m.slice(0, 160)}`);
     }
 
     if (typeof runner.warmStart === "function") {
@@ -363,7 +388,7 @@ for (let n = 1; n <= runs; n++) {
 
 restore();
 
-const PHASES = ["ctor", "hot_init", "tree_cache", "prepare", "discoverAll", "tree_final", "buildMap", "startup_changes", "ready_ms", "startup_run", "verified_ms", "warm", "save_1", "save_2"];
+const PHASES = ["ctor", "hot_init", "tree_cache", "prepare", "discoverAll", "tree_final", "buildMap", "startup_changes", "ready_ms", "startup_run", "verified_ms", "confirm", "warm", "save_1", "save_2"];
 // Session 1 may still be paying for whatever ran before the bench; a cold
 // session never does (its cache was just deleted), so every cold one counts.
 const steady = sessions.length > 1 && scenario !== "cold" ? sessions.slice(1) : sessions;
