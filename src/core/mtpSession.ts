@@ -181,10 +181,9 @@ class MtpSession {
           method: node.method,
           passed: state === "passed",
           skipped: state === "skipped",
-          message:
-            state === "failed"
-              ? [raw["error.message"], raw["error.stacktrace"]].filter(Boolean).join("\n")
-              : undefined,
+          // Message and stack trace separately, as a TRX carries them.
+          message: state === "failed" ? (raw["error.message"] as string | undefined) : undefined,
+          stackTrace: state === "failed" ? (raw["error.stacktrace"] as string | undefined) || undefined : undefined,
           durationMs: typeof raw["time.duration-ms"] === "number" ? (raw["time.duration-ms"] as number) : undefined,
         });
       }

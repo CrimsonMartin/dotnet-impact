@@ -47,12 +47,20 @@ export class HotPatcher {
     /** helper-deltas and helper-hotpatch source dirs shipped with the extension. */
     private readonly deltasSrcDir: string,
     private readonly hookSrcDir: string,
-    private readonly log: (m: string) => void = () => undefined
+    private readonly log: (m: string) => void = () => undefined,
+    /**
+     * Separate host fleet (`impact serve` passes "serve"): its own
+     * registration dir, pipe prefix and runsettings, so two processes on one
+     * cache (the daemon and a VS Code window) never push deltas into each
+     * other's testhosts. Unset: the extension's historical names.
+     */
+    fleet?: string
   ) {
     const cache = cacheDirFor(repoRoot);
-    this.hotDir = path.join(cache, "hotpatch-hosts");
-    this.pipeBase = `impact-${path.basename(cache)}`;
-    this.runsettingsFile = path.join(cache, "hot.runsettings");
+    const suffix = fleet ? `-${fleet}` : "";
+    this.hotDir = path.join(cache, `hotpatch-hosts${suffix}`);
+    this.pipeBase = `impact-${path.basename(cache)}${suffix}`;
+    this.runsettingsFile = path.join(cache, `hot${suffix}.runsettings`);
   }
 
   /** Write the runsettings (hook dll must exist first); call before sessions start. */

@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- `impact serve`: a per-repo daemon that keeps the extension's warm
+  machinery (vstest/MTP test sessions, the hot-patch delta service) alive
+  between CLI calls. While it runs, `impact run` hands the run to it and
+  prints the same report and exit code it would have produced itself; a
+  method-body edit then comes back in a few hundred milliseconds instead of
+  a build plus `dotnet test`. `impact serve --detach` starts it in the
+  background, `--status` shows its resident memory, `--stop` ends it, and it
+  exits by itself after 15 idle minutes (`--idle-minutes`). Nothing starts a
+  daemon unless asked: `impact serve`, or `impact run --daemon` /
+  `IMPACT_DAEMON=1` to start one on demand. `--no-daemon` /
+  `IMPACT_NO_DAEMON=1` bypass it. See docs/serve.md.
+- CLI run reports list failures in a stable order, and failures from warm
+  test sessions carry the message and stack trace separately, as `dotnet
+  test` reports them (the stack trace also gives the Test Explorer a
+  failure location for session runs now).
 - CLI: `impact run` has an exit code for "not verified". 0 = verified pass or
   nothing affected, 1 = tests or build failed, 2 = usage, 3 = tests did not
   run (no map, shadow busy, timeout, no dotnet, no commits, a `--base` that

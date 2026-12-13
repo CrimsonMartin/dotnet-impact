@@ -14,13 +14,29 @@ const VALUE_FLAGS = new Set([
   "--max-size-gb",
   "--timeout",
   "--wait-lock",
+  "--idle-minutes",
 ]);
-const BOOL_FLAGS = new Set(["--staged", "--refresh", "--if-missing", "--ci", "--strict", "--dry-run"]);
+const BOOL_FLAGS = new Set([
+  "--staged",
+  "--refresh",
+  "--if-missing",
+  "--ci",
+  "--strict",
+  "--dry-run",
+  // impact serve (src/core/serve)
+  "--daemon",
+  "--no-daemon",
+  "--detach",
+  "--stop",
+  "--status",
+  "--warm-coverage",
+]);
 
 const COMMAND_FLAGS: Record<string, string[]> = {
   "build-map": ["--refresh", "--parallel", "--if-missing"],
   affected: ["--base", "--staged", "--format"],
-  run: ["--base", "--staged", "--ci", "--strict", "--format", "--timeout", "--wait-lock"],
+  run: ["--base", "--staged", "--ci", "--strict", "--format", "--timeout", "--wait-lock", "--daemon", "--no-daemon"],
+  serve: ["--idle-minutes", "--detach", "--stop", "--status", "--warm-coverage"],
   status: [],
   doctor: ["--format"],
   // `impact cache <status|prune|clear>`: the subcommand arrives as a positional.
@@ -61,6 +77,13 @@ export function validateCommandArgs(p: ParsedArgs): string[] {
   const waitLock = p.flags.get("--wait-lock");
   if (typeof waitLock === "string" && !(secondsValue(waitLock) >= 0)) {
     errors.push(`--wait-lock ${waitLock} is not valid (expected: seconds, 0 or more)`);
+  }
+  const idle = p.flags.get("--idle-minutes");
+  if (typeof idle === "string" && !/^\d+$/.test(idle)) {
+    errors.push(`--idle-minutes ${idle} is not valid (expected: a whole number of minutes, 0 = never)`);
+  }
+  if (p.flags.has("--daemon") && p.flags.has("--no-daemon")) {
+    errors.push("--daemon and --no-daemon are mutually exclusive");
   }
   return errors;
 }

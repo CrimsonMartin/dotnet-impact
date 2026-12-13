@@ -296,6 +296,10 @@ sealed class RunHandler : ITestRunEventsHandler
             message = r.ErrorMessage == null && r.ErrorStackTrace == null
                 ? null
                 : $"{r.ErrorMessage}{(r.ErrorStackTrace != null ? "\n" + r.ErrorStackTrace : "")}".Trim(),
+            // The parts separately, as a TRX carries them (Message / StackTrace):
+            // CLI reports must not depend on which runner produced the outcome.
+            error = r.ErrorMessage,
+            stack = r.ErrorStackTrace,
         }).ToArray();
         if (tests.Length > 0) _emit(new { id = _id, type = "results", tests });
     }
