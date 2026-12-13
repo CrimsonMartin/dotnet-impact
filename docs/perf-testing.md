@@ -34,6 +34,14 @@ scaffold fixture, checked for behaviour. It fails when
   about 30 ms, 5 ms and 130 ms; the ceilings exist to catch a warm path that
   silently fell back to a build, and are far too loose to catch drift.
 
+Both jobs install the .NET 10 SDK into its own directory with
+`actions/setup-dotnet` instead of using the runner's default. Hosted runners
+moved to SDK 11 in December 2026, and under it `npm test` and `bench.mjs` hang
+instead of failing (`bench.mjs` never finishes its first pass). Until that is
+understood, CI measures Impact on the SDK its fixtures target. Each bench step
+inside the smoke run is killed after 12 minutes so a hang reports as a failed
+check, and the jobs have their own timeouts.
+
 CI does **not** compare milliseconds between commits. Hosted runners are too
 noisy for that, and a threshold tight enough to mean something would flake.
 The results (`bench.json`, `startup.json`, `smoke.json`) are uploaded as the
