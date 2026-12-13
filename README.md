@@ -120,6 +120,8 @@ For an AI coding agent, `impact run <files>` after each edit gives sub-minute
 feedback scoped to the blast radius of the change. Put that in your repo's
 agent docs (`CLAUDE.md` or equivalent) so agents discover it.
 
+![Claude Code changes a discount threshold, Impact's hook reports the one affected test that now fails, the agent updates the test, the hook reports 3 passed.](docs/demo-agent.gif)
+
 In CI, the same selection turns a PR build into an affected-only run:
 `impact run --base <PR base> --ci` (where `--ci` exits 3 instead of soft-skips
 on missing infrastructure), with the map restored from a cache and
