@@ -18,6 +18,7 @@ import * as crypto from "crypto";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
+import type { ExecuteRunOptions, RunReport } from "../cliRun";
 import { cacheDirFor } from "../util";
 
 export const PROTOCOL = 1;
@@ -45,12 +46,18 @@ export interface HelloMsg {
 }
 export interface RunMsg {
   type: "run";
-  /** The CLI argv after `impact` (command first), exactly as the user typed it. */
-  argv: string[];
-  /** Client cwd: file arguments resolve against it, like the in-process CLI. */
-  cwd: string;
-  /** Environment the run semantics depend on (IMPACT_* switches). */
-  env?: Record<string, string>;
+  /**
+   * executeRun options minus the callbacks (signal, onProgress): every
+   * plain-data field the CLI passes travels as-is, so options the run
+   * contract grows later reach the daemon without a protocol change.
+   */
+  opts: WireRunOptions;
+}
+export type WireRunOptions = Omit<ExecuteRunOptions, "signal" | "onProgress">;
+/** Abort the client's run in flight; `reason` becomes the AbortSignal reason (timeout | interrupted | cancelled). */
+export interface CancelMsg {
+  type: "cancel";
+  reason: string;
 }
 export interface StatusMsg {
   type: "status";
@@ -58,7 +65,7 @@ export interface StatusMsg {
 export interface StopMsg {
   type: "stop";
 }
-export type ClientMsg = HelloMsg | RunMsg | StatusMsg | StopMsg;
+export type ClientMsg = HelloMsg | RunMsg | CancelMsg | StatusMsg | StopMsg;
 
 // ---- daemon -> client ----
 export interface WelcomeMsg {
@@ -84,18 +91,18 @@ export interface QueuedMsg {
 export interface StartedMsg {
   type: "started";
 }
-export interface OutMsg {
-  type: "out";
-  stream: "stdout" | "stderr";
-  data: string;
+/** One executeRun onProgress line; the client replays them in order once the report arrives. */
+export interface ProgressMsg {
+  type: "progress";
+  line: string;
 }
 export interface HeartbeatMsg {
   type: "heartbeat";
 }
 export interface DoneMsg {
   type: "done";
-  exit: number;
-  /** Fast-path label of the run's last runAffected: hit | miss | off(<why>). Diagnostic only. */
+  report: RunReport;
+  /** Full fast-path label of the run: hit | miss | off(<why>). Diagnostic only. */
   fastPath?: string;
   ms: number;
 }
@@ -111,7 +118,7 @@ export type DaemonMsg =
   | RefusedMsg
   | QueuedMsg
   | StartedMsg
-  | OutMsg
+  | ProgressMsg
   | HeartbeatMsg
   | DoneMsg
   | StatusReplyMsg
@@ -135,7 +142,7 @@ export interface DaemonStatus {
   runs: number;
   busy: boolean;
   queued: number;
-  lastRun?: { exit: number; fastPath?: string; ms: number; at: string };
+  lastRun?: { status: string; fastPath?: string; ms: number; at: string };
   /** Resident set of the daemon and every descendant (testhosts, vstest.console, delta service, ...). */
   memory: { totalBytes: number; processes: ProcessMemory[] };
   /** Warm state was dropped because another process changed the shadow or HEAD (count). */

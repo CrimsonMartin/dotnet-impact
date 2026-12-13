@@ -14,6 +14,7 @@ import { spawn } from "child_process";
 import * as fs from "fs";
 import * as net from "net";
 import * as path from "path";
+import type { ExecuteRunOptions, RunReport } from "../cliRun";
 import {
   buildId,
   DaemonMsg,
@@ -246,66 +247,97 @@ export interface DelegateOptions {
   /** Start a detached daemon when none is running (`run --daemon`). */
   autoStart: boolean;
   idleMinutes?: number;
-  stdout?: (s: string) => void;
-  stderr?: (s: string) => void;
+  /** Notes about the daemon itself (never results); default stderr. */
+  note?: (s: string) => void;
 }
 
+export interface Served {
+  report: RunReport;
+  /** executeRun progress lines, in order, for the caller to replay. */
+  progress: string[];
+  /** Full fast-path label (hit | miss | off(<why>)). */
+  fastPath?: string;
+}
+
+const DEFAULT_WAIT_LOCK_MS = 10_000;
+
 /**
- * Hand `argv` to the repo's daemon. Returns the run's exit code, or null when
- * the caller must run in-process (no daemon, other build, daemon died or
- * hung mid-run). Never returns an exit code the daemon did not send.
+ * Hand an executeRun call to the repo's daemon. Returns the daemon's report,
+ * or null when the caller must run in-process (no daemon, other build,
+ * daemon died or hung mid-run, queue wait over budget). Never returns a
+ * report the daemon did not send.
  */
-export async function delegateRun(
-  repoRoot: string,
-  argv: string[],
-  cwd: string,
-  opts: DelegateOptions
-): Promise<number | null> {
-  const out = opts.stdout ?? ((s: string) => process.stdout.write(s));
-  const err = opts.stderr ?? ((s: string) => process.stderr.write(s));
+export async function delegateRun(repoRoot: string, opts: ExecuteRunOptions, d: DelegateOptions): Promise<Served | null> {
+  const note = d.note ?? ((s: string) => process.stderr.write(s));
   const found = await discover(repoRoot);
   let conn: Connection | null = null;
   if (found.state === "running") conn = found.conn;
   else if (found.state === "mismatch") {
     // An older (or newer) Impact left this daemon behind. Its warm state was
     // built by other code: retire it rather than mix builds.
-    err(
-      `impact: stopping daemon pid ${found.conn.info.pid} (build ${found.conn.welcome.build}, this CLI ${buildId()})\n`
-    );
+    note(`impact: stopping daemon pid ${found.conn.info.pid} (build ${found.conn.welcome.build}, this CLI ${buildId()})\n`);
     await stopDaemon(repoRoot, found.conn, found.conn.info);
   } else if (found.state === "unresponsive") {
-    err(`impact: daemon pid ${found.info.pid} is not answering; running in-process\n`);
+    note(`impact: daemon pid ${found.info.pid} is not answering; running in-process\n`);
     return null;
   }
-  if (!conn && opts.autoStart) conn = await startDetached(repoRoot, { idleMinutes: opts.idleMinutes });
+  if (!conn && d.autoStart) conn = await startDetached(repoRoot, { idleMinutes: d.idleMinutes });
   if (!conn) return null;
 
-  const env: Record<string, string> = {};
-  for (const [k, v] of Object.entries(process.env)) if (k.startsWith("IMPACT_") && v !== undefined) env[k] = v;
-  conn.sock.write(encode({ type: "run", argv, cwd, env }));
-  let stdout = "";
-  for (;;) {
-    const m = await conn.next(HEARTBEAT_TIMEOUT_MS);
-    if (!m) {
-      conn.close(); // the daemon sees the close and cancels whatever it was doing
-      err("impact: lost the daemon mid-run; running in-process\n");
-      return null;
+  const { signal, onProgress: _onProgress, ...wire } = opts;
+  void _onProgress;
+  if (signal?.aborted) {
+    conn.close();
+    return null;
+  }
+  const c = conn;
+  const onAbort = () => c.sock.write(encode({ type: "cancel", reason: String(signal?.reason ?? "cancelled") }));
+  signal?.addEventListener("abort", onAbort, { once: true });
+  c.sock.write(encode({ type: "run", opts: wire }));
+  const progress: string[] = [];
+  // Waiting behind another client's run is bounded by our own lock budget,
+  // the same wait an in-process run would spend on the held shadow lock.
+  let queueDeadline: number | null = null;
+  try {
+    for (;;) {
+      let timeout = HEARTBEAT_TIMEOUT_MS;
+      if (queueDeadline !== null) timeout = Math.max(1, Math.min(timeout, queueDeadline - Date.now()));
+      const m = await c.next(timeout);
+      if (!m) {
+        if (queueDeadline !== null && Date.now() >= queueDeadline) {
+          note("impact: daemon busy with another run; running in-process\n");
+        } else if (!signal?.aborted) {
+          note("impact: lost the daemon mid-run; running in-process\n");
+        }
+        return null; // the daemon sees the close and cancels or drops the run
+      }
+      switch (m.type) {
+        case "queued":
+          queueDeadline = Date.now() + (opts.waitLockMs ?? DEFAULT_WAIT_LOCK_MS);
+          break;
+        case "started":
+          queueDeadline = null;
+          break;
+        case "progress":
+          progress.push(m.line);
+          break;
+        case "done":
+          // An internal error inside the daemon says nothing about the code
+          // under test: let the in-process run give the verdict instead.
+          if (m.report.status === "not-verified" && m.report.reason === "internal-error") {
+            note(`impact: daemon run failed (${m.report.detail ?? "internal error"}); running in-process\n`);
+            return null;
+          }
+          return { report: m.report, progress, fastPath: m.fastPath };
+        case "refused":
+          return null;
+        default:
+          break; // heartbeat
+      }
     }
-    switch (m.type) {
-      case "out":
-        if (m.stream === "stdout") stdout += m.data;
-        else err(m.data);
-        break;
-      case "done":
-        out(stdout);
-        conn.close();
-        return m.exit;
-      case "refused":
-        conn.close();
-        return null;
-      default:
-        break; // started / queued / heartbeat: keep waiting
-    }
+  } finally {
+    signal?.removeEventListener("abort", onAbort);
+    c.close();
   }
 }
 

@@ -15,7 +15,7 @@ import * as fs from "fs";
 import * as net from "net";
 import * as path from "path";
 import { recordCacheUse, releaseCacheUse } from "../cachePrune";
-import { parseCliArgs, validateCommandArgs } from "../cliArgs";
+import { executeRun, RunReport } from "../cliRun";
 import { WarmCoverage } from "../coverageSession";
 import { HotPatcher } from "../hotpatch";
 import { acquireFileLock } from "../lock";
@@ -44,7 +44,6 @@ import {
   serveLockPath,
   writeServeInfo,
 } from "./protocol";
-import { runCommandBody } from "./runCommand";
 
 export interface DaemonOptions {
   /** Exit after this many minutes without a request; 0 = never. */
@@ -60,15 +59,8 @@ interface Job {
   sock: net.Socket;
   msg: RunMsg;
   abort: AbortController;
-  /** Shadow-lock wait deadline, counted from arrival like the in-process lock wait. */
-  deadline: number;
-  /** Set when the deadline passed while queued: the run reports the lock as held. */
-  lockExpired: boolean;
-  timer?: NodeJS.Timeout;
   settled: boolean;
 }
-
-const DEFAULT_WAIT_LOCK_MS = 10_000;
 
 export class ServeDaemon {
   readonly repoRoot: string;
@@ -214,6 +206,7 @@ export class ServeDaemon {
   private onConnection(sock: net.Socket): void {
     let authed = false;
     let sameBuild = false;
+    let job: Job | null = null;
     const send = (m: DaemonMsg) => {
       if (!sock.destroyed) sock.write(encode(m));
     };
@@ -254,7 +247,23 @@ export class ServeDaemon {
               sock.end();
               return;
             }
-            this.enqueue(sock, msg);
+            if (job) {
+              sock.destroy(); // one run per connection
+              return;
+            }
+            job = this.enqueue(sock, msg);
+            return;
+          case "cancel":
+            // The client's own budget ran out (--timeout) or it was
+            // interrupted: abort with its reason so the report says so.
+            if (job && !job.settled) {
+              const i = this.queue.indexOf(job);
+              if (i >= 0) {
+                this.queue.splice(i, 1);
+                job.settled = true;
+                sock.destroy();
+              } else job.abort.abort(String(msg.reason || "cancelled"));
+            }
             return;
           default:
             sock.destroy();
@@ -273,57 +282,35 @@ export class ServeDaemon {
 
   // ---- runs ----
 
-  private enqueue(sock: net.Socket, msg: RunMsg): void {
+  private enqueue(sock: net.Socket, msg: RunMsg): Job {
     this.lastActivity = Date.now();
     clearTimeout(this.idleTimer);
-    const job: Job = {
-      sock,
-      msg,
-      abort: new AbortController(),
-      deadline: Date.now() + waitLockMs(msg),
-      lockExpired: false,
-      settled: false,
-    };
+    const job: Job = { sock, msg, abort: new AbortController(), settled: false };
     sock.on("close", () => {
       if (job.settled) return;
-      // Client gone (killed, Ctrl-C): a queued run is dropped, a running one
-      // is aborted; its lock is released by the run body's finally.
-      job.abort.abort();
+      // Client gone (killed, Ctrl-C, gave up waiting in the queue): a queued
+      // run is dropped, a running one aborted; executeRun releases the lock.
+      job.abort.abort("cancelled");
       const i = this.queue.indexOf(job);
       if (i >= 0) {
         this.queue.splice(i, 1);
-        clearTimeout(job.timer);
         job.settled = true;
       }
       if (this.active === job) this.log("serve: client disconnected mid-run — cancelling");
     });
-
-    // `affected` is selection only (map + git, no shadow, no lock): no queue.
-    if (parseCliArgs(msg.argv).command === "affected") {
-      void this.execute(job);
-      return;
-    }
     const ahead = this.queue.length + (this.active ? 1 : 0);
-    if (ahead > 0) {
-      sock.write(encode({ type: "queued", ahead }));
-      // The in-process CLI would give up on a held shadow lock after its wait;
-      // a queued request does the same, with the same message and exit code.
-      job.timer = setTimeout(() => {
-        const i = this.queue.indexOf(job);
-        if (i < 0) return;
-        this.queue.splice(i, 1);
-        job.lockExpired = true;
-        void this.execute(job);
-      }, Math.max(0, job.deadline - Date.now()));
-    }
+    // The client bounds its own wait (its shadow-lock budget) and falls back
+    // to an in-process run, which then meets the held lock like any other
+    // process would: same verdict as two in-process runs racing.
+    if (ahead > 0) sock.write(encode({ type: "queued", ahead }));
     this.queue.push(job);
     this.pump();
+    return job;
   }
 
   private pump(): void {
     if (this.active || this.queue.length === 0) return;
     const job = this.queue.shift()!;
-    clearTimeout(job.timer);
     this.active = job;
     void this.execute(job).finally(() => {
       this.active = null;
@@ -341,59 +328,47 @@ export class ServeDaemon {
     send({ type: "started" });
     const heartbeat = setInterval(() => send({ type: "heartbeat" }), HEARTBEAT_MS);
     let fastPath: string | undefined;
-    let exit = 1;
-    const parsed = parseCliArgs(job.msg.argv);
-    const errors = [...parsed.errors, ...validateCommandArgs(parsed)];
-    const isRun = parsed.command === "run";
     let runner: Runner | null = null;
     let coherence: { finish(ok: boolean): void } | null = null;
-    let ok = false;
+    let report: RunReport | null = null;
     try {
-      if (errors.length > 0) throw new Error(errors.join("; "));
       await this.ready;
       runner = this.newRunner((m) => {
         const hit = /^timing: fastpath=(\S+)/.exec(m);
         if (hit) fastPath = hit[1];
       });
-      if (isRun && !job.lockExpired) {
-        this.activeRunner = runner;
-        coherence = this.coherence.attach(runner);
-      }
-      const io = {
-        out: (s: string) => send({ type: "out", stream: "stdout", data: s }),
-        err: (s: string) => send({ type: "out", stream: "stderr", data: s }),
-      };
-      exit = await runCommandBody(parsed, {
-        repoRoot: this.repoRoot,
-        cwd: job.msg.cwd,
-        runner,
-        io,
+      this.activeRunner = runner;
+      coherence = this.coherence.attach(runner);
+      report = await executeRun(runner, {
+        ...job.msg.opts,
         signal: job.abort.signal,
-        waitLockMs: Math.max(0, job.deadline - Date.now()),
-        lockUnavailable: job.lockExpired,
+        onProgress: (line) => send({ type: "progress", line }),
       });
-      ok = true;
     } catch (e) {
       this.log(`serve: run failed: ${(e as Error).message}`);
     } finally {
       clearInterval(heartbeat);
-      coherence?.finish(ok && !job.abort.signal.aborted);
+      // Warm state survives only a run that completed: an abort or an
+      // internal error may have left hosts and delta service disagreeing.
+      const incomplete =
+        !report ||
+        (report.status === "not-verified" &&
+          ["internal-error", "timeout", "interrupted", "cancelled"].includes(report.reason ?? ""));
+      coherence?.finish(!incomplete && !job.abort.signal.aborted);
       runner?.staticMapper.dispose();
       if (this.activeRunner === runner) this.activeRunner = null;
     }
     job.settled = true;
-    if (!ok) {
+    if (!report) {
       // No `done`: the client treats a run without a verdict like a crashed
-      // daemon and runs in-process. Never a made-up exit code.
+      // daemon and runs in-process. Never a made-up result.
       job.sock.destroy();
       return;
     }
     const ms = Date.now() - started;
-    if (isRun) {
-      this.runs++;
-      this.lastRun = { exit, fastPath, ms, at: new Date().toISOString() };
-    }
-    send({ type: "done", exit, fastPath, ms });
+    this.runs++;
+    this.lastRun = { status: report.status, fastPath, ms, at: new Date().toISOString() };
+    send({ type: "done", report, fastPath, ms });
     job.sock.end();
   }
 
@@ -455,11 +430,10 @@ export class ServeDaemon {
       clearTimeout(this.idleTimer);
       clearInterval(this.watchdog);
       for (const j of this.queue.splice(0)) {
-        clearTimeout(j.timer);
         j.settled = true;
         j.sock.destroy(); // client falls back to an in-process run
       }
-      this.active?.abort.abort();
+      this.active?.abort.abort("cancelled");
       const t0 = Date.now();
       while (this.active && Date.now() - t0 < 10_000) await new Promise((r) => setTimeout(r, 50));
       this.active?.sock.destroy();
@@ -494,11 +468,6 @@ export class ServeDaemon {
     })();
     return this.stopping;
   }
-}
-
-function waitLockMs(msg: RunMsg): number {
-  const v = Number(msg.env?.IMPACT_WAIT_LOCK_MS);
-  return Number.isFinite(v) && v >= 0 ? v : DEFAULT_WAIT_LOCK_MS;
 }
 
 /** Foreground entry (`impact serve`): run until stopped; resolves with the exit code. */

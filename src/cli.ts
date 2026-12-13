@@ -40,7 +40,7 @@ import { parseCliArgs, validateCommandArgs } from "./core/cliArgs";
 import { executeRun } from "./core/cliRun";
 import { acquireShadowLock } from "./core/lock";
 import { Runner } from "./core/runner";
-import { delegateToDaemon, runServeCommand } from "./core/serve/serveCli";
+import { executeRunServed, runServeCommand } from "./core/serve/serveCli";
 import { git } from "./core/util";
 
 const USAGE =
@@ -68,16 +68,8 @@ async function main(): Promise<number> {
     return runCacheCommand(parsed, await findRepoRoot(process.cwd()).catch(() => undefined));
   }
   const repoRoot = await findRepoRoot(process.cwd());
-  // ---- impact serve hook (src/core/serve, docs/serve.md) ----
-  // `serve` is the daemon itself; `run` / `affected` go to this repo's
-  // daemon when one is running (identical output and exit code), else fall
-  // through to the in-process path below.
+  // impact serve (src/core/serve, docs/serve.md): the daemon itself.
   if (parsed.command === "serve") return runServeCommand(parsed, repoRoot);
-  if (parsed.command === "run" || parsed.command === "affected") {
-    const served = await delegateToDaemon(parsed, repoRoot, process.argv.slice(2));
-    if (served !== null) return served;
-  }
-  // ---- end impact serve hook ----
   // Owner + last-used for the cache pruner; this process counts as a user until it exits.
   recordCacheUse(repoRoot);
   process.on("exit", () => releaseCacheUse(repoRoot));
@@ -183,7 +175,9 @@ async function main(): Promise<number> {
       // In --ci mode the same conditions FAIL the job instead — a pipeline
       // that silently skips its tests green-lights untested code (#24).
       const ci = parsed.flags.has("--ci");
-      const report = await executeRun(runner, {
+      // impact serve: a running daemon for this repo returns the same report
+      // executeRun would (src/core/serve/serveCli.ts); --no-daemon bypasses.
+      const report = await executeRunServed(parsed, runner, {
         files: parsed.files,
         cwd: process.cwd(),
         base,

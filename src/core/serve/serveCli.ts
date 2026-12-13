@@ -8,6 +8,8 @@
  *   impact serve --status                                pid, uptime, runs, resident memory
  */
 import { ParsedArgs } from "../cliArgs";
+import { executeRun, ExecuteRunOptions, RunReport } from "../cliRun";
+import type { Runner } from "../runner";
 import { daemonStatus, delegateRun, discover, startDetached, stopDaemon } from "./client";
 import { runDaemon } from "./daemon";
 
@@ -54,7 +56,7 @@ export async function runServeCommand(parsed: ParsedArgs, repoRoot: string): Pro
         (st.idleMinutes > 0 ? ` (exits after ${st.idleMinutes} min idle)` : " (idle exit off)")
     );
     if (st.lastRun)
-      console.log(`  last run     exit ${st.lastRun.exit}, ${st.lastRun.ms} ms, fast path ${st.lastRun.fastPath ?? "n/a"}`);
+      console.log(`  last run     ${st.lastRun.status}, ${st.lastRun.ms} ms, fast path ${st.lastRun.fastPath ?? "n/a"}`);
     if (st.foreignResets) console.log(`  warm resets  ${st.foreignResets} (another process changed the shadow or HEAD)`);
     console.log(`  memory       ${mb(st.memory.totalBytes)} resident in ${st.memory.processes.length} process(es)`);
     for (const p of st.memory.processes) console.log(`    ${String(p.pid).padStart(7)}  ${mb(p.rssBytes).padStart(7)}  ${p.name}`);
@@ -105,18 +107,25 @@ export function daemonBypassed(parsed: ParsedArgs): boolean {
 }
 
 /**
- * The hook src/cli.ts calls for `run` / `affected` before doing the work
- * itself: the exit code when a daemon served the command, null to run
- * in-process. Auto-start only when asked (--daemon or IMPACT_DAEMON=1).
+ * Drop-in for executeRun in src/cli.ts: the daemon's report when this repo
+ * has a running daemon of the same build, the in-process executeRun
+ * otherwise. Progress lines are replayed through opts.onProgress before the
+ * report is returned, so the CLI renders exactly what it would have printed
+ * itself. Auto-start only when asked (--daemon or IMPACT_DAEMON=1).
  */
-export async function delegateToDaemon(parsed: ParsedArgs, repoRoot: string, argv: string[]): Promise<number | null> {
-  if (daemonBypassed(parsed)) return null;
-  const autoStart =
-    parsed.command === "run" && (parsed.flags.has("--daemon") || process.env.IMPACT_DAEMON === "1");
-  try {
-    return await delegateRun(repoRoot, argv, process.cwd(), { autoStart, idleMinutes: DEFAULT_IDLE_MINUTES });
-  } catch (e) {
-    process.stderr.write(`impact: daemon unavailable (${(e as Error).message}); running in-process\n`);
-    return null;
+export async function executeRunServed(parsed: ParsedArgs, runner: Runner, opts: ExecuteRunOptions): Promise<RunReport> {
+  if (!daemonBypassed(parsed)) {
+    const autoStart = parsed.flags.has("--daemon") || process.env.IMPACT_DAEMON === "1";
+    const served = await delegateRun(runner.repoRoot, opts, { autoStart, idleMinutes: DEFAULT_IDLE_MINUTES }).catch(
+      (e: Error) => {
+        process.stderr.write(`impact: daemon unavailable (${e.message}); running in-process\n`);
+        return null;
+      }
+    );
+    if (served) {
+      for (const line of served.progress) opts.onProgress?.(line);
+      return served.report;
+    }
   }
+  return executeRun(runner, opts);
 }
