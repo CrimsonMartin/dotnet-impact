@@ -1,5 +1,39 @@
 # Changelog
 
+## Unreleased
+
+- Fix (stale green): a library rebuilt for one test project was copied only
+  into the output dirs of the test projects in that run. Another test project
+  sharing the library kept its older copy, and a later run of that project
+  alone (an explicit run from the tree, or a save that selected only it)
+  built nothing and ran the old library. Every run now checks that each test
+  project it is about to run holds the current build of every project it
+  references, a rebuilt library is copied to all test projects that share it,
+  and their testhosts restart.
+- Fix (stale green): a hot patch carried only the files the save named. A
+  file that had changed on disk without reaching a run (its save's run was
+  superseded by an explicit run, an external change with the watcher off or
+  ignored) stayed out of the warm testhosts while tests kept passing on the
+  old code. Impact now keeps its own record of what the binaries and the
+  live hosts were made from; every file that differs joins the delta (or
+  forces a build), and its tests are selected with the next save. A save run
+  pushed aside by an explicit or coverage run is run afterwards instead of
+  being dropped.
+- Fix (stale green): with one testhost dead (killed, crashed) and others
+  alive, a save was hot-patched into the survivors and the dead project's
+  tests ran through `dotnet test --no-build`, on the dll from before the
+  edit. A hot-patched run that would execute anywhere but in a patched host
+  is now rebuilt and run again.
+- Fix: a build of one part of the solution reset the hot-patch state while
+  testhosts outside that build still held earlier patches; the next patch for
+  them was computed against a baseline they were not running
+  (`BadImageFormatException` in the patched method, and a fix that stayed
+  red). Ending a patch epoch now releases the testhosts that held its
+  patches.
+- Fix: a hot-patched edit in a test file failed with `FileNotFoundException:
+  Could not load file or assembly 'X.dll'` when the library it calls was
+  loaded in the same delta session.
+
 ## 0.5.0
 
 - Faster startup when reopening a repo. Test projects whose sources changed
