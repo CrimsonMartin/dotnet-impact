@@ -51,6 +51,14 @@
       {
         "command": "dotnetImpact.toggleLiveTesting",
         "title": "Impact: Toggle live testing"
+      },
+      {
+        "command": "dotnetImpact.clearCache",
+        "title": "Impact: Clear cache for this repository"
+      },
+      {
+        "command": "dotnetImpact.showCacheUsage",
+        "title": "Impact: Show cache usage"
       }
     ],
     "menus": {
@@ -141,6 +149,29 @@
           "type": "string",
           "default": "",
           "description": "Full path to the dotnet executable. Leave empty to auto-detect (PATH, DOTNET_ROOT, ~/.dotnet, system install locations)."
+        },
+        "dotnetImpact.cache.autoPrune": {
+          "type": "boolean",
+          "default": true,
+          "description": "Clean up the cache (~/.impact) automatically: once a day, in the background, remove caches of repositories that no longer exist, strip rebuildable build outputs from repositories not opened for a while, and keep the total under the size budget. The repository you have open is never evicted."
+        },
+        "dotnetImpact.cache.staleDays": {
+          "type": "number",
+          "default": 30,
+          "minimum": 0,
+          "description": "Days without opening a repository before its rebuildable cache parts (shadow worktree, build outputs, coverage copies, build logs) are removed. The impact map and learned bindings are kept, so reopening is a rebuild, not a relearn. 0 disables."
+        },
+        "dotnetImpact.cache.removeAfterDays": {
+          "type": "number",
+          "default": 180,
+          "minimum": 0,
+          "description": "Days without opening a repository before its whole cache is removed. 0 disables."
+        },
+        "dotnetImpact.cache.maxSizeGb": {
+          "type": "number",
+          "default": 20,
+          "minimum": 0,
+          "description": "Size budget for all caches together, in GB. When exceeded, the least recently used repositories lose their rebuildable parts first; the repository you have open and any used within the last 7 days are never touched. 0 disables."
         },
         "dotnetImpact.maxParallelCoverageRuns": {
           "type": "number",
