@@ -10,7 +10,7 @@
  * never prints a half-run's output in front of the real one; stderr is
  * relayed live (progress and FAIL lines for a human watching).
  */
-import { spawn } from "child_process";
+import { spawnSync } from "child_process";
 import * as fs from "fs";
 import * as net from "net";
 import * as path from "path";
@@ -213,17 +213,28 @@ export async function startDetached(
   const args = [path.join(packageRoot(), "out", "cli.js"), "serve"];
   if (opts.idleMinutes !== undefined) args.push("--idle-minutes", String(opts.idleMinutes));
   if (opts.warmCoverage) args.push("--warm-coverage");
-  const child = spawn(process.execPath, args, {
+  // Double fork: a short-lived launcher starts the daemon and exits, so the
+  // daemon is never a child of this CLI process. (An interrupted `impact run`
+  // kills its own process tree; an auto-started daemon must not be in it.)
+  const launcher =
+    "const { spawn } = require('child_process');" +
+    "const [fd, ...args] = process.argv.slice(1);" +
+    "const c = spawn(process.execPath, args, { detached: true, stdio: ['ignore', +fd, +fd], windowsHide: true });" +
+    "process.stdout.write(String(c.pid)); c.unref();";
+  const res = spawnSync(process.execPath, ["-e", launcher, "3", ...args], {
     cwd: repoRoot,
-    detached: true,
-    stdio: ["ignore", fd, fd],
+    stdio: ["ignore", "pipe", "inherit", fd],
     env: { ...process.env, IMPACT_NO_DAEMON: "1" },
+    encoding: "utf8",
     windowsHide: true,
+    timeout: 30_000,
   });
   fs.closeSync(fd);
-  let exitCode: number | null = null;
-  child.on("exit", (code) => (exitCode = code ?? 1));
-  child.unref();
+  const daemonPid = Number(res.stdout);
+  if (!Number.isInteger(daemonPid) || daemonPid <= 0) {
+    process.stderr.write(`impact serve: could not start the daemon; see ${log}\n`);
+    return null;
+  }
   const deadline = Date.now() + (opts.timeoutMs ?? 60_000);
   while (Date.now() < deadline) {
     const info = readServeInfo(repoRoot);
@@ -234,10 +245,10 @@ export async function startDetached(
       // Someone else's daemon won the race (another client auto-starting):
       // fine as long as it runs our build.
     }
-    if (exitCode !== null) {
+    if (!pidAlive(daemonPid)) {
       const again = readServeInfo(repoRoot);
       if (again && pidAlive(again.pid)) continue;
-      process.stderr.write(`impact serve: daemon exited during startup (exit ${exitCode}); see ${log}\n`);
+      process.stderr.write(`impact serve: daemon exited during startup; see ${log}\n`);
       return null;
     }
     await new Promise((r) => setTimeout(r, 100));

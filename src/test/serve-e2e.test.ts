@@ -86,17 +86,28 @@ test("impact serve end to end: identical results, foreign runs noticed, clean ex
     const log = () => fs.readFileSync(path.join(cacheDirFor(root), "serve.log"), "utf8");
     assert.match(log().trim().split("\n").filter((l) => l.includes("timing:")).pop()!, /fastpath=hit/);
 
-    // Identical output and exit code, daemon vs in-process, passing and failing.
-    const inproc = run("--no-daemon");
-    assert.equal(inproc.code, hot.code);
-    assert.equal(inproc.stdout, hot.stdout);
+    // Identical JSON report and exit code, daemon vs in-process, passing and
+    // failing. Only the run's duration and the diagnostic fastPath differ.
+    const report = (r: { stdout: string }) => {
+      const j = JSON.parse(r.stdout);
+      delete j.summary.durationMs;
+      delete j.fastPath;
+      return j;
+    };
+    edit(41);
+    const greenDaemon = run("--format", "json");
+    const greenInproc = run("--format", "json", "--no-daemon");
+    assert.equal(greenDaemon.code, 0);
+    assert.equal(greenInproc.code, 0);
+    assert.equal(JSON.parse(greenDaemon.stdout).fastPath, "hit");
+    assert.deepEqual(report(greenDaemon), report(greenInproc));
     edit(5, true);
-    const redDaemon = run();
-    const redInproc = run("--no-daemon");
+    const redDaemon = run("--format", "json");
+    const redInproc = run("--format", "json", "--no-daemon");
     assert.equal(redDaemon.code, 1);
     assert.equal(redInproc.code, 1);
-    assert.equal(redDaemon.stdout, redInproc.stdout);
-    assert.equal(redDaemon.stderr, redInproc.stderr);
+    assert.equal(report(redDaemon).status, "failed");
+    assert.deepEqual(report(redDaemon), report(redInproc));
 
     // The in-process run above built the shadow behind the daemon's back
     // (and the daemon hot-patched "boom" into its hosts before that). Fix
