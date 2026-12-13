@@ -109,7 +109,7 @@ TestSessionInfo? EnsureSession(string dll)
     }
     var handler = new SessionHandler();
     // StartTestSession blocks on the reply. A vstest.console without the
-    // test-session API (18.12+, shipped with the .NET 11 SDK) logs "Invalid
+    // test-session API (18.10+; the .NET 11 SDK ships 18.12) logs "Invalid
     // Message" and never answers, so the call must not run on this thread.
     var start = Task.Run(() => wrapper.StartTestSession(new[] { dll }, RunSettings, handler));
     if (!start.Wait(TimeSpan.FromSeconds(60)))

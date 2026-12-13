@@ -5,7 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { vstestSupportsSessions } from "../core/vstestSession";
 
-// vstest 18.12 (the .NET 11 SDK) dropped StartTestSession: the request is
+// vstest 18.10 dropped StartTestSession (the .NET 11 SDK ships 18.12): the request is
 // logged as an invalid message and never answered, which used to hang the
 // session helper. The probe reads the message-type table next to
 // vstest.console.dll so start() can pick a vstest that still has the API.

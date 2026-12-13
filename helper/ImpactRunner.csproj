@@ -17,18 +17,21 @@
 
   <!--
     Opt-in (-p:ImpactBundleVstest=true): fetch a vstest.console that still has
-    the test-session API and record where it is. vstest 18.12+ (the .NET 11
-    SDK) removed that API, and the warm-testhost path cannot work without it.
+    the test-session API and record where it is. vstest 18.10+ (the .NET 11
+    SDK ships 18.12) removed that API, and the warm-testhost path cannot work
+    without it. 18.9.0 is the last version with it, and the first that reads
+    the runtimeconfig.dev.json the .NET 11 SDK writes (older ones throw a
+    NullReferenceException on its missing additionalProbingPaths).
     The package is used in place from the NuGet folder; nothing is copied.
   -->
   <ItemGroup Condition="'$(ImpactBundleVstest)' == 'true'">
-    <PackageDownload Include="Microsoft.TestPlatform.Portable" Version="[17.14.1]" />
+    <PackageDownload Include="Microsoft.TestPlatform.Portable" Version="[18.9.0]" />
   </ItemGroup>
 
   <Target Name="ImpactRecordVstestPath" AfterTargets="Build" Condition="'$(ImpactBundleVstest)' == 'true'">
     <WriteLinesToFile
       File="$(OutDir)vstest-console-path.txt"
-      Lines="$([MSBuild]::EnsureTrailingSlash('$(NuGetPackageRoot)'))microsoft.testplatform.portable/17.14.1/tools/net8.0/vstest.console.dll"
+      Lines="$([MSBuild]::EnsureTrailingSlash('$(NuGetPackageRoot)'))microsoft.testplatform.portable/18.9.0/tools/net8.0/vstest.console.dll"
       Overwrite="true" />
   </Target>
 

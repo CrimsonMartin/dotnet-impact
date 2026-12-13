@@ -40,8 +40,8 @@ const SESSION_API_MARKER = Buffer.from("TestSession.StartTestSession", "utf16le"
 
 /**
  * Whether the vstest.console at `vstestDll` can keep warm testhosts
- * (StartTestSession). vstest 18.12, shipped with the .NET 11 SDK, removed the
- * API: it logs the request as an invalid message and never answers it.
+ * (StartTestSession). vstest 18.10 removed the API (the .NET 11 SDK ships
+ * 18.12): it logs the request as an invalid message and never answers it.
  */
 export function vstestSupportsSessions(vstestDll: string): boolean {
   try {
@@ -187,8 +187,8 @@ export class SessionRunner {
       const bundle = !vstestSupportsSessions(vstest);
       if (bundle) {
         this.log(
-          `${vstest} has no test-session API (removed in vstest 18.12 / .NET 11 SDK); ` +
-            "using Microsoft.TestPlatform.Portable 17.14.1 from NuGet for warm test hosts"
+          `${vstest} has no test-session API (removed in vstest 18.10; the .NET 11 SDK ships 18.12); ` +
+            "using Microsoft.TestPlatform.Portable 18.9.0 from NuGet for warm test hosts"
         );
       }
       const dll = await this.buildHelper(bundle);

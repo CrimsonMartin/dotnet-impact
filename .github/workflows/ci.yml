@@ -16,9 +16,9 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
-      # Pin the .NET 10 SDK in its own root: hosted runners now default to
-      # SDK 11, under which the suite and the benches hang (first seen
-      # 2026-12-13, on master as well). A separate install dir keeps the
+      # Pin the .NET 10 SDK in its own root: hosted runners default to SDK 11
+      # and this job is the gate, so it must not move with the runner image
+      # (SDK 11 has its own jobs below). A separate install dir keeps the
       # preinstalled SDKs invisible to `dotnet --list-sdks`.
       - uses: actions/setup-dotnet@v5
         with:
@@ -49,9 +49,9 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
-      # Pin the .NET 10 SDK in its own root: hosted runners now default to
-      # SDK 11, under which the suite and the benches hang (first seen
-      # 2026-12-13, on master as well). A separate install dir keeps the
+      # Pin the .NET 10 SDK in its own root: hosted runners default to SDK 11
+      # and this job is the gate, so it must not move with the runner image
+      # (SDK 11 has its own jobs below). A separate install dir keeps the
       # preinstalled SDKs invisible to `dotnet --list-sdks`.
       - uses: actions/setup-dotnet@v5
         with:
@@ -68,8 +68,9 @@ jobs:
           retention-days: 14
 
   # The same guard with only the .NET 11 SDK visible. Its vstest.console
-  # (18.12) has no test-session API, which used to hang the session helper;
-  # Impact now restores a session-capable vstest.console from NuGet there.
+  # (18.12) has no test-session API, which used to hang the session helper
+  # (first seen 2026-12-13); Impact now restores a session-capable
+  # vstest.console from NuGet there.
   # The fixtures target net10.0/net8.0, so those runtimes (not SDKs) are
   # added to the same root.
   bench-smoke-sdk11:
