@@ -351,7 +351,9 @@ export class SessionRunner {
       signal?.removeEventListener("abort", onAbort);
       if (signal?.aborted) return null;
       if (!res.ok && tests.length === 0) {
-        this.log(`session run failed (${res.error ?? "unknown"}); falling back`);
+        // The reason is in what vstest reported for this run or on the helper's stderr.
+        const detail = [...logs, this.stderrTail.join("")].join("\n").trim().slice(-800);
+        this.log(`session run failed (${res.error ?? "unknown"}); falling back${detail ? `\n${detail}` : ""}`);
         return null;
       }
       // Zero matches must not read as green (dotnet test fails on a stale
