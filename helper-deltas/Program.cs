@@ -13,6 +13,15 @@
 //   -> {"id":1,"cmd":"load","binlog":"/abs/x.complog","csproj":"/abs/Lib.csproj","dll":"/abs/Lib.dll",
 //       "caps":["Baseline","AddMethodToExistingType",...]}   caps optional: live-host capability intersection
 //   <- {"id":1,"type":"done","ok":true,"assembly":"Lib"}
+//      Optional on load, for baselines persisted by an EARLIER session (the
+//      cold first save, the opt-in warm start):
+//       "verifySources":true      refuse unless every source the complog
+//                                 embeds is byte-identical to the file on disk
+//       "exempt":["/abs/Calc.cs"] files excused from that check (the ones
+//                                 being saved: their difference IS the delta)
+//       "defer":true              no EnC session restart per load; the first
+//                                 delta starts one session for the whole set
+//                                 (it may carry "caps" for that start)
 //   -> {"id":2,"cmd":"delta","files":["/abs/Calc.cs","/abs/Consumer.cs"],
 //       "apiGuardExempt":["/abs/Lib.csproj"]}
 //      ("file":"/abs/Calc.cs" also accepted for a single edit; "csproj" accepted and ignored
@@ -28,6 +37,8 @@
 //      rude-edit diagnostics are deliberately excluded — rude edits are valid
 //      C#, the build path succeeds and would immediately clear the squiggly.
 //   -> {"id":3,"cmd":"reset"}   drop all state (after a real rebuild)
+//   -> {"id":4,"cmd":"prime","caps":[...]}   start the session and compile the loaded
+//      projects now, so the first delta is as quick as the ones after it
 //
 // Baselines chain across generations inside the EnC session. Loading a
 // project REBUILDS the merged solution and RESTARTS the session, which
@@ -50,6 +61,7 @@ var stdout = Console.Out;
 void Emit(object payload) => stdout.WriteLine(JsonSerializer.Serialize(payload));
 
 Emit(new { type = "ready" });
+JitWarmup.Start();
 string? line;
 while ((line = Console.ReadLine()) != null)
 {
@@ -68,6 +80,20 @@ while ((line = Console.ReadLine()) != null)
                 solution.Reset();
                 Emit(new { id, type = "done", ok = true });
                 break;
+            case "prime":
+            {
+                // Pay the first emit's fixed costs (EnC session start, the
+                // loaded projects' compilations) ahead of the first save.
+                if (root.TryGetProperty("caps", out var pcEl) && pcEl.ValueKind == JsonValueKind.Array)
+                    solution.CapsForDeferredStart(pcEl.EnumerateArray()
+                        .Select(c => c.GetString())
+                        .Where(c => !string.IsNullOrWhiteSpace(c))
+                        .Select(c => c!)
+                        .ToImmutableArray());
+                var (primed, why) = solution.Prime();
+                Emit(new { id, type = "done", ok = primed, reason = why });
+                break;
+            }
             case "snapshot":
             {
                 // Freeze a binlog into a complog RIGHT AFTER a build: complogs
@@ -125,7 +151,17 @@ while ((line = Console.ReadLine()) != null)
                         .ToImmutableArray();
                     if (list.Length > 0) caps = list;
                 }
-                var (ok, reason, assembly) = solution.Load(binlog, csproj, dll, caps);
+                var defer = root.TryGetProperty("defer", out var dfEl) && dfEl.ValueKind == JsonValueKind.True;
+                HashSet<string>? exemptSources = null;
+                if (root.TryGetProperty("verifySources", out var vsEl) && vsEl.ValueKind == JsonValueKind.True)
+                {
+                    exemptSources = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    if (root.TryGetProperty("exempt", out var exEl) && exEl.ValueKind == JsonValueKind.Array)
+                        foreach (var e in exEl.EnumerateArray())
+                            if (e.GetString() is { } exemptPath)
+                                exemptSources.Add(exemptPath);
+                }
+                var (ok, reason, assembly) = solution.Load(binlog, csproj, dll, caps, exemptSources, defer);
                 if (ok) Emit(new { id, type = "done", ok = true, assembly });
                 else Emit(new { id, type = "done", ok = false, reason });
                 break;
@@ -153,6 +189,15 @@ while ((line = Console.ReadLine()) != null)
                     foreach (var e in exemptEl.EnumerateArray())
                         if (e.GetString() is { } s)
                             exempt.Add(s);
+
+                // Deferred loads leave the session unstarted; the hosts that
+                // exist by now say what they can apply.
+                if (root.TryGetProperty("caps", out var dcEl) && dcEl.ValueKind == JsonValueKind.Array)
+                    solution.CapsForDeferredStart(dcEl.EnumerateArray()
+                        .Select(c => c.GetString())
+                        .Where(c => !string.IsNullOrWhiteSpace(c))
+                        .Select(c => c!)
+                        .ToImmutableArray());
 
                 var (updates, reason2, diags) = solution.DeltaAsync(files, exempt).GetAwaiter().GetResult();
                 if (updates == null)
@@ -261,6 +306,8 @@ sealed class EncSolution
         public required Dictionary<string, SourceText> Texts;
         /// <summary>Backs the solution's lazy loaders; must outlive every session using Info.</summary>
         public required SolutionReader Reader;
+        /// <summary>Loaded with the earlier-session proof (pdb pairing + references), not just the document check.</summary>
+        public bool InputsVerified;
         /// <summary>File path -> document id, valid for the CURRENT session build.</summary>
         public Dictionary<string, DocumentId> Documents = new(StringComparer.OrdinalIgnoreCase);
         public void Dispose() => Reader.Dispose();
@@ -275,14 +322,39 @@ sealed class EncSolution
     /// re-read disk baselines the hosts have already moved past, so loads are refused.</summary>
     private bool _committed;
 
+    /// <param name="verifyExempt">Non-null = the baseline was persisted by an earlier
+    /// session: additionally require every embedded source to equal the file
+    /// on disk, except the listed files (the ones being saved).</param>
+    /// <param name="defer">Skip the per-load session restart; the first delta
+    /// (or the next non-deferred load) starts one session for the whole set.</param>
     public (bool Ok, string Reason, string Assembly) Load(
-        string complogPath, string csproj, string dll, ImmutableArray<string>? caps)
+        string complogPath, string csproj, string dll, ImmutableArray<string>? caps,
+        HashSet<string>? verifyExempt = null, bool defer = false)
     {
         if (_committed)
             // Restarting the session now would re-baseline from disk while the
             // hosts run committed generations — the caller must rebuild
             // (which resets the epoch) instead.
             return (false, "mid-epoch load — rebuild needed", "");
+
+        // Already in the session, verified, from the same complog + dll:
+        // only the source check can have changed since.
+        if (verifyExempt != null
+            && _projects.TryGetValue(csproj, out var have)
+            && have.InputsVerified
+            && string.Equals(have.ComplogPath, complogPath, StringComparison.OrdinalIgnoreCase)
+            && string.Equals(have.Dll, dll, StringComparison.OrdinalIgnoreCase))
+        {
+            var moved = ChangedSourceFile(have.Texts, verifyExempt);
+            if (moved != null)
+                return (false, $"baseline mismatch: {moved} on disk differs from the baseline source — rebuild needed", "");
+            if (!defer && _service == null)
+            {
+                var (rebuilt, why) = RebuildSession();
+                if (!rebuilt) return (false, why, "");
+            }
+            return (true, "", have.AssemblyName);
+        }
 
         var reader = SolutionReader.Create(complogPath, BasicAnalyzerKind.OnDisk);
         ProjectInfo? info = null;
@@ -307,6 +379,8 @@ sealed class EncSolution
         // as out-of-sync (ENC1008 "stale project"). Rebuild each text from the
         // complog tree's string WITH its encoding + checksum algorithm.
         var texts = new Dictionary<string, SourceText>(StringComparer.OrdinalIgnoreCase);
+        HashSet<Guid>? referenceMvids = null;
+        HashSet<string>? defines = null;
         using (var callReader = CompilerCallReaderUtil.Create(complogPath, BasicAnalyzerKind.OnDisk))
         {
             var data = callReader
@@ -324,6 +398,14 @@ sealed class EncSolution
                         text.ToString(),
                         text.Encoding ?? tree.Encoding ?? new UTF8Encoding(encoderShouldEmitUTF8Identifier: false),
                         text.ChecksumAlgorithm);
+                }
+                if (verifyExempt != null)
+                {
+                    referenceMvids = ReferenceMvids(data.Compilation);
+                    defines = new HashSet<string>(
+                        data.Compilation.SyntaxTrees.FirstOrDefault()?.Options.PreprocessorSymbolNames
+                            ?? Enumerable.Empty<string>(),
+                        StringComparer.Ordinal);
                 }
             }
         }
@@ -345,6 +427,31 @@ sealed class EncSolution
                 + "— dll and complog come from different builds; rebuild needed", "");
         }
 
+        // A baseline from an earlier session is only as good as the proof
+        // that nothing moved since. Deltas are computed from the complog's
+        // sources, so a file that differs on disk WITHOUT being part of the
+        // save would be missing from every delta: the hosts would keep
+        // running its old code, green. Compared by content, not mtime.
+        if (verifyExempt != null)
+        {
+            // Same sources do not make the same assembly: the dll must also
+            // have been compiled against the references the complog holds.
+            // With the pdb's document hashes (above) that pins every input
+            // of a deterministic build, i.e. the dll IS this baseline's.
+            var foreign = ForeignBuild(dll, referenceMvids, defines);
+            if (foreign != null)
+            {
+                reader.Dispose();
+                return (false, $"baseline mismatch: {foreign} — rebuild needed", "");
+            }
+            var moved = ChangedSourceFile(texts, verifyExempt);
+            if (moved != null)
+            {
+                reader.Dispose();
+                return (false, $"baseline mismatch: {moved} on disk differs from the baseline source — rebuild needed", "");
+            }
+        }
+
         var loaded = new LoadedProject
         {
             Csproj = csproj,
@@ -358,10 +465,20 @@ sealed class EncSolution
             Info = info,
             Texts = texts,
             Reader = reader,
+            InputsVerified = verifyExempt != null,
         };
         if (caps.HasValue) _caps = caps.Value;
         if (_projects.TryGetValue(csproj, out var old)) old.Dispose();
         _projects[csproj] = loaded;
+
+        if (defer)
+        {
+            // One session start for the whole batch instead of one per load
+            // (every restart re-adds every project): DeltaAsync starts it
+            // lazily, and a failure there lands on the build path.
+            TearDownSession();
+            return (true, "", loaded.AssemblyName);
+        }
 
         var (ok, reason) = RebuildSession();
         if (!ok)
@@ -372,6 +489,53 @@ sealed class EncSolution
             return (false, reason, "");
         }
         return (true, "", loaded.AssemblyName);
+    }
+
+    /// <summary>Capability set for a session that deferred loads have not started yet.</summary>
+    public void CapsForDeferredStart(ImmutableArray<string> caps)
+    {
+        if (_committed || caps.Length == 0 || caps.SequenceEqual(_caps)) return;
+        _caps = caps;
+        // A session primed before the hosts existed assumed the default set:
+        // nothing is committed yet, so restart it with what they really report.
+        if (_service != null) TearDownSession();
+    }
+
+    /// <summary>
+    /// Start the session and build every loaded project's compilation — the
+    /// fixed costs the first delta would otherwise pay (seconds on a real
+    /// solution, against ~100 ms per delta afterwards). Emits nothing and
+    /// commits nothing: the session is exactly what the first delta would
+    /// have started lazily.
+    /// </summary>
+    public (bool Ok, string Reason) Prime()
+    {
+        if (_committed || _projects.Count == 0) return (true, "");
+        if (_service == null)
+        {
+            var (ok, reason) = RebuildSession();
+            if (!ok) return (false, reason);
+        }
+        if (_service == null || _current == null) return (true, "");
+        try
+        {
+            foreach (var project in _current.Projects)
+            {
+                var compilation = project.GetCompilationAsync().GetAwaiter().GetResult();
+                compilation?.GetDeclarationDiagnostics();
+            }
+            // An unchanged solution: walks the engine's own path with nothing to emit.
+            _service.GetUpdatesAsync(
+                _current,
+                ImmutableDictionary<ProjectId, ImpactHotReloadService.RunningProjectInfo>.Empty,
+                CancellationToken.None).GetAwaiter().GetResult();
+            Discard();
+            return (true, "");
+        }
+        catch (Exception e)
+        {
+            return (false, $"prime failed: {e.Message}");
+        }
     }
 
     public async Task<(List<AssemblyUpdate>? Updates, string Reason, List<DiagInfo>? Diagnostics)> DeltaAsync(
@@ -684,6 +848,148 @@ sealed class EncSolution
         }
     }
 
+    /// <summary>Module version ids of everything a compilation references; null when any is unreadable.</summary>
+    private static HashSet<Guid>? ReferenceMvids(Compilation compilation)
+    {
+        var mvids = new HashSet<Guid>();
+        foreach (var reference in compilation.References)
+        {
+            try
+            {
+                if (reference is not PortableExecutableReference pe) return null;
+                var module = pe.GetMetadata() switch
+                {
+                    AssemblyMetadata a => a.GetModules()[0],
+                    ModuleMetadata m => m,
+                    _ => null,
+                };
+                if (module == null) return null;
+                var md = module.GetMetadataReader();
+                mvids.Add(md.GetGuid(md.GetModuleDefinition().Mvid));
+            }
+            catch
+            {
+                return null;
+            }
+        }
+        return mvids;
+    }
+
+    /// <summary>Portable-pdb custom debug information: the compilation's metadata references.</summary>
+    private static readonly Guid MetadataReferenceInfoKind = new("7E4D4708-096E-4C5C-AEDA-CB10BA6A740D");
+
+    /// <summary>Portable-pdb custom debug information: the compilation's options.</summary>
+    private static readonly Guid CompilationOptionsKind = new("B5FEEC05-8CD0-4A83-96DA-466284BB4BD8");
+
+    /// <summary>
+    /// Why the dll cannot be the output of the complog's compilation, or null
+    /// when it provably is one: the pdb next to it is the dll's own (debug
+    /// directory id) and records exactly the reference set the complog holds
+    /// (by module version id — a reference whose API changed has a new one)
+    /// and the same preprocessor symbols.
+    /// Anything unreadable or absent is a refusal: this check exists to
+    /// PROVE, and the build path is always there.
+    /// </summary>
+    private static string? ForeignBuild(string dll, HashSet<Guid>? complogReferences, HashSet<string>? complogDefines)
+    {
+        try
+        {
+            if (complogReferences == null || complogDefines == null) return "the baseline's references are unreadable";
+            var pdbPath = Path.ChangeExtension(dll, ".pdb");
+            if (!File.Exists(pdbPath)) return $"{Path.GetFileName(dll)} has no pdb";
+            using var pdbStream = File.OpenRead(pdbPath);
+            using var provider = System.Reflection.Metadata.MetadataReaderProvider.FromPortablePdbStream(pdbStream);
+            var pdb = provider.GetMetadataReader();
+
+            using var pe = new System.Reflection.PortableExecutable.PEReader(File.OpenRead(dll));
+            var paired = false;
+            foreach (var entry in pe.ReadDebugDirectory())
+            {
+                if (entry.Type != System.Reflection.PortableExecutable.DebugDirectoryEntryType.CodeView) continue;
+                var id = new System.Reflection.Metadata.BlobContentId(pdb.DebugMetadataHeader!.Id);
+                paired = pe.ReadCodeViewDebugDirectoryData(entry).Guid == id.Guid;
+            }
+            if (!paired) return $"{Path.GetFileName(pdbPath)} is not the pdb of {Path.GetFileName(dll)}";
+
+            var recorded = new HashSet<Guid>();
+            var found = false;
+            foreach (var handle in pdb.GetCustomDebugInformation(System.Reflection.Metadata.EntityHandle.ModuleDefinition))
+            {
+                var info = pdb.GetCustomDebugInformation(handle);
+                if (pdb.GetGuid(info.Kind) != MetadataReferenceInfoKind) continue;
+                found = true;
+                // Per reference: name\0 aliases\0 flags(1) timestamp(4) size(4) mvid(16).
+                var blob = pdb.GetBlobReader(info.Value);
+                while (blob.RemainingBytes > 0)
+                {
+                    for (var s = 0; s < 2; s++)
+                    {
+                        var end = blob.IndexOf(0);
+                        if (end < 0) return "unreadable reference record in the pdb";
+                        blob.Offset += end + 1;
+                    }
+                    blob.Offset += 1 + 4 + 4;
+                    recorded.Add(blob.ReadGuid());
+                }
+            }
+            if (!found) return $"{Path.GetFileName(pdbPath)} records no compilation references";
+            if (!recorded.SetEquals(complogReferences))
+                return $"{Path.GetFileName(dll)} was compiled against different references than its baseline";
+
+            // Same sources and references under different #defines are a
+            // different program. The pdb's compilation options (key NUL value
+            // NUL ...) carry the symbols the dll was compiled with.
+            var builtDefines = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var handle in pdb.GetCustomDebugInformation(System.Reflection.Metadata.EntityHandle.ModuleDefinition))
+            {
+                var info = pdb.GetCustomDebugInformation(handle);
+                if (pdb.GetGuid(info.Kind) != CompilationOptionsKind) continue;
+                var pairs = Encoding.UTF8.GetString(pdb.GetBlobBytes(info.Value)).Split('\0');
+                for (var i = 0; i + 1 < pairs.Length; i += 2)
+                    if (pairs[i] == "define")
+                        foreach (var symbol in pairs[i + 1].Split(',', StringSplitOptions.RemoveEmptyEntries))
+                            builtDefines.Add(symbol);
+            }
+            if (!builtDefines.SetEquals(complogDefines))
+                return $"{Path.GetFileName(dll)} was compiled with different preprocessor symbols than its baseline";
+            return null;
+        }
+        catch (Exception e)
+        {
+            return $"{Path.GetFileName(dll)} could not be checked against its baseline ({e.GetType().Name})";
+        }
+    }
+
+    /// <summary>
+    /// First baseline source whose bytes on disk no longer hash to the
+    /// baseline's checksum (file name only; a missing file counts), or null
+    /// when the tree still IS the baseline apart from <paramref name="exempt"/>.
+    /// </summary>
+    private static string? ChangedSourceFile(Dictionary<string, SourceText> byPath, HashSet<string> exempt)
+    {
+        foreach (var (path, text) in byPath)
+        {
+            if (exempt.Contains(path)) continue;
+            try
+            {
+                using var stream = File.OpenRead(path);
+                byte[] onDisk = text.ChecksumAlgorithm switch
+                {
+                    SourceHashAlgorithm.Sha1 => System.Security.Cryptography.SHA1.HashData(stream),
+                    SourceHashAlgorithm.Sha256 => System.Security.Cryptography.SHA256.HashData(stream),
+                    _ => Array.Empty<byte>(), // unknown algorithm: unprovable
+                };
+                if (!onDisk.AsSpan().SequenceEqual(text.GetChecksum().AsSpan()))
+                    return Path.GetFileName(path);
+            }
+            catch
+            {
+                return Path.GetFileName(path); // unreadable or gone: not the baseline
+            }
+        }
+        return null;
+    }
+
     /// <summary>
     /// First complog document whose checksum disagrees with the dll's portable
     /// PDB (file name only), or null when the pair is coherent. A missing or
@@ -844,5 +1150,114 @@ static class ApiGuard
         // members default private.
         return node is not Microsoft.CodeAnalysis.CSharp.Syntax.BaseTypeDeclarationSyntax
             || node.Parent is Microsoft.CodeAnalysis.CSharp.Syntax.TypeDeclarationSyntax;
+    }
+}
+
+/// <summary>
+/// The first emit of a fresh service is dominated by one-off process costs —
+/// JIT of the compiler and the EnC engine, MEF composition — not by the edit:
+/// seconds, against ~100 ms for every emit after it. This runs one throwaway
+/// Edit-and-Continue round trip on a private one-method project, on a
+/// background thread, the moment the service is up: by the time the first
+/// real delta is asked for (the complogs still have to load, the testhosts
+/// to start) most of that cost is paid. Its own workspace and session; it
+/// never touches the real solution. IMPACT_ENC_WARMUP=0 turns it off.
+/// </summary>
+static class JitWarmup
+{
+    public static void Start()
+    {
+        if (Environment.GetEnvironmentVariable("IMPACT_ENC_WARMUP") == "0") return;
+        new Thread(Run) { IsBackground = true, Name = "impact-enc-warmup" }.Start();
+    }
+
+    private static void Run()
+    {
+        var debug = Environment.GetEnvironmentVariable("IMPACT_ENC_DEBUG") == "1";
+        var dir = Path.Combine(Path.GetTempPath(), "impact-enc-warmup-" + Environment.ProcessId);
+        try
+        {
+            Directory.CreateDirectory(dir);
+            var file = Path.Combine(dir, "W.cs");
+            var dll = Path.Combine(dir, "W.dll");
+            var encoding = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false);
+            SourceText Version(int k) => SourceText.From(
+                "public static class W { public static int F(int x) { return x + " + k + "; } }\n",
+                encoding, SourceHashAlgorithm.Sha256);
+
+            var runtimeDir = Path.GetDirectoryName(typeof(object).Assembly.Location)!;
+            var references = new[] { "System.Private.CoreLib.dll", "System.Runtime.dll" }
+                .Select(f => Path.Combine(runtimeDir, f))
+                .Where(File.Exists)
+                .Select(f => (MetadataReference)MetadataReference.CreateFromFile(f));
+
+            using var workspace = ImpactEncWorkspace.Create();
+            var projectId = ProjectId.CreateNewId();
+            var documentId = DocumentId.CreateNewId(projectId);
+            var solution = workspace.CurrentSolution
+                .AddProject(ProjectInfo.Create(
+                    projectId, VersionStamp.Create(), "W", "W", LanguageNames.CSharp,
+                    filePath: Path.Combine(dir, "W.csproj"),
+                    outputFilePath: dll,
+                    compilationOptions: new CSharpCompilationOptions(
+                        OutputKind.DynamicallyLinkedLibrary, optimizationLevel: OptimizationLevel.Debug),
+                    parseOptions: CSharpParseOptions.Default,
+                    metadataReferences: references))
+                .AddDocument(DocumentInfo.Create(
+                    documentId, "W.cs",
+                    loader: TextLoader.From(TextAndVersion.Create(Version(1), VersionStamp.Create(), file)),
+                    filePath: file));
+            solution = solution.WithProjectCompilationOutputInfo(
+                projectId, solution.GetProject(projectId)!.CompilationOutputInfo.WithAssemblyPath(dll));
+
+            var compilation = solution.GetProject(projectId)!.GetCompilationAsync().GetAwaiter().GetResult()!;
+            using (var pe = File.Create(dll))
+            using (var pdb = File.Create(Path.ChangeExtension(dll, ".pdb")))
+            {
+                var emitted = compilation.Emit(pe, pdb, options: new Microsoft.CodeAnalysis.Emit.EmitOptions(
+                    debugInformationFormat: Microsoft.CodeAnalysis.Emit.DebugInformationFormat.PortablePdb));
+                if (!emitted.Success) return;
+            }
+
+            var service = new ImpactHotReloadService(workspace.Services, ImmutableArray.Create("Baseline"));
+            service.StartSessionAsync(solution, CancellationToken.None).GetAwaiter().GetResult();
+            try
+            {
+                var updates = service.GetUpdatesAsync(
+                    solution.WithDocumentText(documentId, Version(2)),
+                    ImmutableDictionary<ProjectId, ImpactHotReloadService.RunningProjectInfo>.Empty,
+                    CancellationToken.None).GetAwaiter().GetResult();
+                if (debug)
+                    Console.Error.WriteLine($"[enc-warmup] {updates.Status}, {updates.ProjectUpdates.Length} update(s)");
+                try
+                {
+                    service.DiscardUpdate();
+                }
+                catch
+                {
+                    /* nothing pending */
+                }
+            }
+            finally
+            {
+                service.EndSession();
+            }
+        }
+        catch (Exception e)
+        {
+            // Purely an optimization: a failed warm-up costs nothing but the time it saved.
+            if (debug) Console.Error.WriteLine($"[enc-warmup] failed: {e.Message}");
+        }
+        finally
+        {
+            try
+            {
+                Directory.Delete(dir, recursive: true);
+            }
+            catch
+            {
+                /* temp dir: best effort */
+            }
+        }
     }
 }

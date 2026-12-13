@@ -40,6 +40,15 @@ import { findBuiltDll, findBuiltDlls, StaticMapper } from "./staticmap";
 import { parseTrx, TestOutcome } from "./trx";
 import { cacheDirFor, classFilter, exec, git, parseStatusZ, toRepoRelative } from "./util";
 import type { SessionRunner } from "./vstestSession";
+import {
+  recentRuns,
+  recordBaselineDll,
+  recordRecentRuns,
+  referenceClosure,
+  reusableBuild,
+  warmOrder,
+  WarmStartResult,
+} from "./warm";
 import { ensureShadow, Shadow, syncOverlay } from "./worktree";
 
 export { parseTrx } from "./trx";
@@ -855,10 +864,15 @@ export class Runner {
       for (const b of built) {
         const complog = b.binlog.replace(/\.binlog$/, ".complog");
         const calls = await this.hotpatch.snapshot(b.binlog, complog);
-        if (calls === null) delete binlogs[b.relKey];
-        else if (calls > 0) {
+        if (calls === null) {
+          delete binlogs[b.relKey];
+          recordBaselineDll(this.repoRoot, b.relKey, null);
+        } else if (calls > 0) {
           binlogs[b.relKey] = complog;
           fresh.push({ info: b.info, complog });
+          // Which dll this baseline describes: a later session reuses the
+          // pair only while the dll is still byte-for-byte this one.
+          recordBaselineDll(this.repoRoot, b.relKey, findBuiltDll(this.shadow!.dir, b.info, this.repoRoot) ?? null);
         }
         // calls === 0: keep the previous baseline untouched.
       }
@@ -978,9 +992,21 @@ export class Runner {
       } catch {
         /* none yet */
       }
-      fastPatched = await this.hotpatch
-        .tryFastPath(affected.changedFiles, this.projectGraph(), binlogs)
-        .catch(() => false);
+      // No testhost alive (first save after a reopen, or after an idle
+      // release): when the previous session's build is provably still
+      // current, start hosts on it and let this save go out as a delta
+      // instead of paying for an msbuild that would reproduce the cache.
+      const cold = await this.coldStart(allRels, affected.changedFiles, signal);
+      if (cold.blocked) fastSkip = "cold-testhost";
+      else
+        fastPatched = await this.hotpatch
+          .tryFastPath(affected.changedFiles, this.projectGraph(), binlogs)
+          .catch(() => false);
+      // Hosts started on the strength of that proof must not outlive a save
+      // that then needs a build after all (rude edit, compile error): were
+      // the build to fail, they would still be running the old code when the
+      // next save arrives. Without them that save builds, as it always did.
+      if (!fastPatched) for (const dll of cold.startedDlls) await this.sessions.release(dll);
     }
 
     // Build phase, minimal-rebuild strategy:
@@ -1003,6 +1029,14 @@ export class Runner {
         if (this.sessions?.available) await this.sessions.releaseAll();
         await this.mtpSessions?.releaseAll(); // resident MTP apps lock their dlls too
         this.hotpatch?.reset();
+      }
+      // The build is the long pole of a cold run; the session helper
+      // (vstest.console) and the delta service take about as long to come up
+      // as msbuild takes to start. Spawn them now instead of after it. Only
+      // the processes: testhosts load the dlls this build is about to write.
+      if (!fastSkip && allRels.size > 0) {
+        void this.sessions?.ensureStarted().catch(() => false);
+        this.hotpatch?.prestart();
       }
       const tBuild = Date.now();
       const built = await this.buildProjects(allRels, signal);
@@ -1151,6 +1185,11 @@ export class Runner {
         else this.lastFailures.add(o.classFqn);
       }
       this.saveLastFailures();
+      recordRecentRuns(this.repoRoot, allRels);
+      // A build just loaded fresh baselines into a service that has yet to
+      // emit anything: let it warm up now, after the results are in, rather
+      // than inside the next save.
+      if (!fastPatched) void this.hotpatch?.prime();
     }
 
     return {
@@ -1161,6 +1200,316 @@ export class Runner {
       outcomes,
       output,
     };
+  }
+
+  /**
+   * Start testhosts on the build a previous session left in the shadow and
+   * load its baselines — but only after proving that build is still the code
+   * on disk (see warm.ts for the three checks). `exemptRel` are the files
+   * being saved: they may differ from the baseline, everything else may not.
+   *
+   * Covers every test project of the run that has no testhost yet — all of
+   * them after a reopen or an idle release, or just the ones a bounded warm
+   * start (or earlier runs) never touched. A host started later than a delta
+   * would load the dll from disk and miss it, so a missing host may only be
+   * added while no delta has been committed (generation 0); past that, or
+   * when the proof fails, the result is `blocked`: the save must build, the
+   * fast path would patch some hosts and run the rest stale.
+   *
+   * Returns the dlls whose hosts this call started, so the caller can take
+   * them down again if the save ends up on the build path after all.
+   */
+  private async coldStart(
+    testRels: Iterable<string>,
+    exemptRel: string[],
+    signal?: AbortSignal,
+    quiet = false
+  ): Promise<{ ok: boolean; blocked: boolean; reason: string; startedDlls: string[]; baselines: number }> {
+    const hot = this.hotpatch;
+    const sessions = this.sessions;
+    if (!hot || !sessions?.available || !this.shadow) {
+      return { ok: false, blocked: false, reason: "", startedDlls: [], baselines: 0 };
+    }
+    const live = hot.hasLiveHosts();
+    const miss = (reason: string) => {
+      if (reason && !quiet) this.logSink(`cold start: ${reason} — using build path`);
+      // With other hosts alive, a test project left without one makes the
+      // fast path unsafe, not merely unavailable.
+      return { ok: false, blocked: live, reason, startedDlls: [] as string[], baselines: 0 };
+    };
+
+    // The run's test projects that have no current testhost.
+    const roots: ProjectInfo[] = [];
+    const dlls: string[] = [];
+    let unbuilt = "";
+    for (const rel of testRels) {
+      const info = this.projectInfoFor(rel);
+      // Resident MTP apps have their own session runner; not handled here.
+      if (!info || info.usesMtpRunner) continue;
+      const built = this.findTestDlls(rel);
+      const cold: string[] = [];
+      for (const dll of built) {
+        if (!live || !(await sessions.warm(dll, { probe: true }))?.warm) cold.push(dll);
+      }
+      if (built.length === 0) unbuilt ||= info.name;
+      else if (cold.length === 0) continue;
+      roots.push(info);
+      dlls.push(...cold);
+    }
+    if (roots.length === 0) return { ok: true, blocked: false, reason: "", startedDlls: [], baselines: 0 };
+    if (unbuilt) return miss(`${unbuilt} is not built`);
+    if (!live && !this.reusePreviousBuild) return miss("");
+    if (live && hot.generation > 0) {
+      return miss(`${roots[0].name} has no testhost and deltas are already committed`);
+    }
+    // Only saves of existing C# files can become deltas at all.
+    if (!exemptRel.every((f) => f.endsWith(".cs") && fs.existsSync(path.join(this.repoRoot, f)))) return miss("");
+
+    const check = reusableBuild({
+      repoRoot: this.repoRoot,
+      shadowDir: this.shadow.dir,
+      projects: referenceClosure(this.projectGraph(), roots),
+      exemptRel,
+      testOutDirs: dlls.map((d) => path.dirname(d)),
+    });
+    if (!check.ok) return miss(check.reason);
+
+    // Nothing is running, so nothing is patched: whatever generation state
+    // an earlier epoch left behind (hosts since released or killed)
+    // describes processes that no longer exist.
+    hot.shadowDir = this.shadow.dir;
+    if (!live) hot.reset();
+
+    // Hosts and baselines come up side by side; the content proof (3) runs
+    // inside the loads. Hosts are only KEPT if every load passes.
+    const started: string[] = [];
+    let reason = "";
+    const t0 = Date.now();
+    let hostsMs = 0;
+    let loadsMs = 0;
+    const exemptShadow = exemptRel.map((f) => path.join(this.shadow!.dir, f));
+    const hostsUp = (async () => {
+      for (const dll of dlls) {
+        if (signal?.aborted) return false;
+        const r = await sessions.warm(dll);
+        if (r?.started) started.push(dll);
+        if (!r?.warm) {
+          reason ||= `no warm testhost for ${path.basename(dll)}`;
+          return false;
+        }
+      }
+      return true;
+    })();
+    let baselines = 0;
+    const loaded = (async () => {
+      for (const p of check.projects) {
+        if (!p.complog) continue;
+        if (signal?.aborted) return false;
+        const r = await hot.loadVerified(p.info.csproj, p.complog, this.shadowPath(p.info.csproj), p.dll, exemptShadow);
+        if (!r.ok) {
+          reason ||= `${p.info.name}: ${r.reason ?? "baseline refused"}`;
+          return false;
+        }
+        if (p.adoptDll) recordBaselineDll(this.repoRoot, p.rel, p.dll);
+        baselines++;
+      }
+      return true;
+    })();
+    const [hostsOk, loadsOk] = await Promise.all([
+      hostsUp.finally(() => (hostsMs = Date.now() - t0)),
+      loaded.finally(() => (loadsMs = Date.now() - t0)),
+    ]);
+    if (!hostsOk || !loadsOk || signal?.aborted) {
+      for (const dll of started) await sessions.release(dll);
+      return miss(signal?.aborted ? "" : reason);
+    }
+    if (!quiet) {
+      this.logSink(
+        `cold start: previous build verified — ${started.length} testhost(s) in ${hostsMs}ms, ` +
+          `${baselines} baseline(s) in ${loadsMs}ms`
+      );
+    }
+    return { ok: true, blocked: false, reason: "", startedDlls: started, baselines };
+  }
+
+  /**
+   * With NO testhost alive (first save after a reopen or an idle release),
+   * hot-patch that save onto the previous session's build when it is provably
+   * current, instead of building (dotnetImpact.reusePreviousBuild). Off by
+   * default: measured, the build is the faster way through that one save —
+   * a fresh delta service compiles the edited project from cold, in process,
+   * where msbuild has a warm compiler server — and the reuse only pays off
+   * from the second save on. Hosts missing while others are alive are a
+   * different matter and are always handled (see coldStart).
+   */
+  reusePreviousBuild = false;
+
+  /**
+   * Opt-in startup warm-up (dotnetImpact.warmStart): bring up testhosts and
+   * baselines BEFORE the first save, for the test projects most likely to
+   * run — owners of the last failures, then the most recently run — up to
+   * `maxHosts` hosts. Each costs resident memory until released, which is
+   * why this is off by default; without it the first save does the same work
+   * on demand for exactly the projects it needs.
+   *
+   * Same proof as the cold first save, per test project. Projects that are
+   * behind their sources (the usual state after a session of hot-patched
+   * edits) get the minimal build first, so the proof can hold; a project
+   * whose closure still fails it is left cold and takes the build path.
+   * Abort `signal` to preempt (a save arrived): a build in flight is killed,
+   * the project in flight is rolled back, finished ones stay. The caller
+   * holds the shadow lock, as for a run.
+   */
+  async warmStart(
+    opts: { maxHosts?: number; signal?: AbortSignal; /** false: never build, only reuse */ build?: boolean } = {}
+  ): Promise<WarmStartResult> {
+    const t0 = Date.now();
+    const result: WarmStartResult = { hosts: 0, baselines: 0, ms: 0, cancelled: false, skipped: [] };
+    const finish = (): WarmStartResult => {
+      result.ms = Date.now() - t0;
+      result.cancelled = opts.signal?.aborted === true;
+      this.logSink(
+        `warm start: ${result.hosts} hosts, ${result.baselines} baselines in ${result.ms} ms` +
+          (result.cancelled ? " (cancelled)" : "") +
+          (result.skipped.length > 0
+            ? ` — left cold: ${result.skipped.map((s) => `${s.project} (${s.reason})`).join("; ")}`
+            : "")
+      );
+      return result;
+    };
+    if (!this.hotpatch || !this.sessions?.available) return finish();
+    // Mirror the tree first: stamps are judged against, and a build would
+    // compile, what the shadow holds.
+    await this.prepare();
+    // With hosts already up (a run got in first) there is nothing cold to warm.
+    if (this.hotpatch.hasLiveHosts()) return finish();
+    this.hotpatch.reset(); // no host alive: no epoch to preserve
+
+    const rels = testProjects(this.projectGraph())
+      .filter((p) => !p.usesMtpRunner)
+      .map((p) => toRepoRelative(this.repoRoot, p.csproj));
+    const failing = new Set<string>();
+    for (const cls of this.lastFailures) {
+      const owner = this.map.entry(cls)?.csproj;
+      if (owner) failing.add(owner);
+    }
+    const maxHosts = Math.max(0, opts.maxHosts ?? 2);
+    const seenBaselines = new Set<string>();
+    const picked: string[] = [];
+    let planned = 0;
+    for (const rel of warmOrder(rels, failing, recentRuns(this.repoRoot))) {
+      const dllCount = this.findTestDlls(rel).length;
+      if (dllCount === 0) continue; // never built: nothing to reuse
+      if (planned + dllCount > maxHosts) {
+        result.skipped.push({ project: this.projectInfoFor(rel)?.name ?? rel, reason: "host limit" });
+        continue;
+      }
+      planned += dllCount;
+      picked.push(rel);
+    }
+
+    // A session usually ends on hot-patched edits: sources newer than the
+    // dlls, so nothing verifies. Bring those projects up to date first — the
+    // same minimal build the first save would have run, moved off the save.
+    // Before any host exists, so nothing holds the dlls it rewrites.
+    if (opts.build !== false) {
+      const stale = picked.filter((rel) => {
+        const info = this.projectInfoFor(rel);
+        return (
+          !!info &&
+          !reusableBuild({
+            repoRoot: this.repoRoot,
+            shadowDir: this.shadow!.dir,
+            projects: referenceClosure(this.projectGraph(), [info]),
+            exemptRel: [],
+            testOutDirs: this.findTestDlls(rel).map((d) => path.dirname(d)),
+          }).ok
+        );
+      });
+      if (stale.length > 0 && !opts.signal?.aborted) {
+        const tBuild = Date.now();
+        const built = await this.minimalBuild(new Set(stale), opts.signal);
+        this.logSink(
+          `warm start: ${stale.length} test project(s) were behind their sources — ` +
+            `${built ? "rebuilt" : "build did not finish"} in ${Date.now() - tBuild} ms`
+        );
+      }
+    }
+
+    for (const rel of picked) {
+      if (opts.signal?.aborted) break;
+      const name = this.projectInfoFor(rel)?.name ?? rel;
+      const r = await this.warmOne(rel, opts.signal);
+      if (r.ok) {
+        result.hosts += r.startedDlls.length;
+        for (const b of r.baselineRels) seenBaselines.add(b);
+      } else if (r.reason) result.skipped.push({ project: name, reason: r.reason });
+    }
+    result.baselines = seenBaselines.size;
+    // The first delta of a fresh service pays for the session start and the
+    // projects' compilations; with hosts up, pay that here too.
+    if (result.hosts > 0 && !opts.signal?.aborted) await this.hotpatch.prime();
+    return finish();
+  }
+
+  /** warmStart's unit of work: one test project, hosts kept only if its whole closure verifies. */
+  private async warmOne(
+    rel: string,
+    signal?: AbortSignal
+  ): Promise<{ ok: boolean; reason: string; startedDlls: string[]; baselineRels: string[] }> {
+    const hot = this.hotpatch!;
+    const sessions = this.sessions!;
+    const info = this.projectInfoFor(rel);
+    const dlls = this.findTestDlls(rel);
+    if (!info) return { ok: false, reason: "", startedDlls: [], baselineRels: [] };
+    const check = reusableBuild({
+      repoRoot: this.repoRoot,
+      shadowDir: this.shadow!.dir,
+      projects: referenceClosure(this.projectGraph(), [info]),
+      exemptRel: [],
+      testOutDirs: dlls.map((d) => path.dirname(d)),
+    });
+    if (!check.ok) return { ok: false, reason: check.reason, startedDlls: [], baselineRels: [] };
+    hot.shadowDir = this.shadow!.dir;
+    const baselineRels: string[] = [];
+    for (const p of check.projects) {
+      if (!p.complog) continue;
+      if (signal?.aborted) return { ok: false, reason: "", startedDlls: [], baselineRels: [] };
+      const r = await hot.loadVerified(p.info.csproj, p.complog, this.shadowPath(p.info.csproj), p.dll, []);
+      if (!r.ok) {
+        return { ok: false, reason: `${p.info.name}: ${r.reason ?? "baseline refused"}`, startedDlls: [], baselineRels: [] };
+      }
+      if (p.adoptDll) recordBaselineDll(this.repoRoot, p.rel, p.dll);
+      baselineRels.push(p.rel);
+    }
+    // Verified first, hosts second: an aborted warm-up never leaves a host
+    // whose closure was not proven.
+    const started: string[] = [];
+    for (const dll of dlls) {
+      const r = signal?.aborted ? null : await sessions.warm(dll);
+      if (r?.started) started.push(dll);
+      if (!r?.warm) {
+        for (const d of started) await sessions.release(d);
+        return { ok: false, reason: signal?.aborted ? "" : "testhost did not start", startedDlls: [], baselineRels };
+      }
+    }
+    return { ok: true, reason: "", startedDlls: started, baselineRels };
+  }
+
+  /**
+   * Give back what the warm processes hold (dotnetImpact.idleReleaseMinutes):
+   * session helper, vstest.console, every testhost, the delta service and its
+   * loaded baselines. Nothing is lost that the next save cannot rebuild — it
+   * finds no live host and starts cold: the reuse proof if the tree still
+   * matches the last build, the build path otherwise (edits that were only
+   * ever hot-patched are in the sources but not in the dlls, which is exactly
+   * what the proof's content check refuses).
+   */
+  releaseWarmProcesses(): void {
+    this.hotpatch?.reset();
+    this.hotpatch?.dispose();
+    this.sessions?.dispose();
+    void this.mtpSessions?.releaseAll();
   }
 
   /** Minimal-rebuild first; any failure falls back to plain builds of the test projects. */

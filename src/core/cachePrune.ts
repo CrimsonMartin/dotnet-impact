@@ -50,7 +50,13 @@ const HEAVY_DIRS = ["shadow", "coverage-warm", "binlogs", "hotpatch-hosts"];
  * Build bookkeeping that describes the shadow's outputs; it goes with them so
  * the next open rebuilds instead of trusting stamps for outputs that are gone.
  */
-const BUILD_STATE_FILES = ["binlogs.json", "build-stamp.json", "own-stamps.json", "overlay-manifest.json"];
+const BUILD_STATE_FILES = [
+  "binlogs.json",
+  "baseline-dlls.json",
+  "build-stamp.json",
+  "own-stamps.json",
+  "overlay-manifest.json",
+];
 
 /** What takes time to relearn; a cache holding any of it is never treated as junk. */
 const LEARNED_STATE = [
