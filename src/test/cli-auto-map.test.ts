@@ -176,6 +176,37 @@ test("hooks never build the map: the Claude Code hook reports no-map, generated 
   }
 });
 
+test("hooks without a map: a json edit outside every project stays silent, project content gets the no-map note", async () => {
+  const root = tinyRepo();
+  try {
+    fs.mkdirSync(path.join(root, ".claude"));
+    fs.mkdirSync(path.join(root, "docs"));
+    const files = {
+      stray: [path.join(root, "package.json"), path.join(root, ".claude", "settings.json"), path.join(root, "docs", "openapi.json")],
+      content: path.join(root, "src", "Lib", "appsettings.json"),
+    };
+    for (const f of [...files.stray, files.content]) fs.writeFileSync(f, "{}\n");
+    const hook = (file: string) =>
+      spawnSync(process.execPath, [CLI, "hook", "claude-code", "--timeout", "30", "--no-daemon"], {
+        input: JSON.stringify({ hook_event_name: "PostToolUse", tool_name: "Write", tool_input: { file_path: file }, cwd: root }),
+        encoding: "utf8",
+        timeout: 120_000,
+      });
+    for (const f of files.stray) {
+      const res = hook(f);
+      assert.equal(res.status, 0, res.stderr);
+      assert.equal(res.stdout, "", f);
+    }
+    const res = hook(files.content);
+    assert.equal(res.status, 0, res.stderr);
+    const out = JSON.parse(res.stdout);
+    assert.equal(out.decision, undefined, "not a block");
+    assert.match(out.hookSpecificOutput.additionalContext, /edit to src\/Lib\/appsettings\.json was not verified \(no-map/);
+  } finally {
+    cleanup(root, true);
+  }
+});
+
 test("planRun: a checkout without a map needs the map build only when autoMap is on", async () => {
   const root = tinyRepo();
   try {

@@ -2,6 +2,7 @@ import * as crypto from "crypto";
 import * as fs from "fs";
 import * as path from "path";
 import { BuildDiagnostic, mapShadowToRepo, parseMsbuildOutput } from "./buildDiagnostics";
+import { FALLBACK_FILE_RE } from "./editKinds";
 import {
   buildRunsettings,
   collectClassCoverage,
@@ -89,8 +90,6 @@ export interface AffectedSet {
   classOwners?: Record<string, string>;
 }
 
-/** Unmapped changed files that justify project-level fallback runs. */
-const FALLBACK_FILE_RE = /\.(cs|csproj|props|targets|config|resx|json|xml|razor|cshtml)$/i;
 
 export class Runner {
   readonly map: ImpactMap;

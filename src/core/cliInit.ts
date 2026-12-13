@@ -1,6 +1,7 @@
 import * as fs from "fs";
 import * as path from "path";
-import { DEFAULT_HOOK_TIMEOUT_S, HOOK_EXTENSIONS, HOOK_SETTINGS_HEADROOM_S } from "./cliHook";
+import { DEFAULT_HOOK_TIMEOUT_S, HOOK_SETTINGS_HEADROOM_S } from "./cliHook";
+import { CODE_EXTENSIONS, CONTENT_EXTENSIONS, SOLUTION_EXTENSIONS } from "./editKinds";
 import { git } from "./util";
 
 /**
@@ -60,8 +61,15 @@ const YAML_BEGIN = "# impact:begin (managed by `impact init`)";
 const YAML_END = "# impact:end";
 const HOOK_MARKER = "# impact:managed";
 
-const EXT_GLOB = `*.{${HOOK_EXTENSIONS.map((e) => e.slice(1)).join(",")}}`;
-const EXT_REGEX = `\\.(${HOOK_EXTENSIONS.map((e) => e.slice(1)).join("|")})$`;
+/**
+ * The file filter of the generated lint-staged and pre-commit.com entries:
+ * C#, MSBuild and solution files. Deliberately not the wider set the agent
+ * hooks react to (editKinds.ts): the lint-staged glob is the config key, so
+ * changing it would leave existing entries behind as duplicates on re-init.
+ */
+const INIT_FILTER_EXTENSIONS = [...CODE_EXTENSIONS, ...SOLUTION_EXTENSIONS];
+const EXT_GLOB = `*.{${INIT_FILTER_EXTENSIONS.map((e) => e.slice(1)).join(",")}}`;
+const EXT_REGEX = `\\.(${INIT_FILTER_EXTENSIONS.map((e) => e.slice(1)).join("|")})$`;
 
 // ---------------------------------------------------------------------------
 // content
@@ -108,7 +116,8 @@ export function agentSnippet(command: string, flavor: "claude" | "generic"): str
   if (flavor === "claude") {
     lines.push(
       "- A PostToolUse hook in `.claude/settings.json` runs the affected tests after every edit of a",
-      `  ${HOOK_EXTENSIONS.join("/")} file and reports failures next to the edit result`,
+      `  ${INIT_FILTER_EXTENSIONS.join("/")} file, or of a ${CONTENT_EXTENSIONS.join("/")} file inside a`,
+      "  .NET project, and reports failures next to the edit result",
       "  (through the `impact serve` daemon, which keeps test hosts warm; `impact serve --stop` ends it).",
       "  A failure there means the tests affected by that edit fail now: fix the code (or the test, if",
       "  the behaviour change is intended) before moving on."

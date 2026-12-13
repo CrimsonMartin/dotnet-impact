@@ -4,7 +4,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
-import { claudeCodeHook, editedFile, hookOutputFor, HookRunReport, isRelevantFile, parseReport, RunImpact } from "../core/cliHook";
+import { claudeCodeHook, editedFile, hookOutputFor, HookRunReport, isRelevantFile, parseReport, RunImpact, shouldRunFor } from "../core/cliHook";
+import { editKind, FALLBACK_FILE_RE } from "../core/editKinds";
 
 /**
  * `impact hook claude-code`: the PostToolUse payload in, Claude Code's hook
@@ -38,16 +39,96 @@ const report = (r: Partial<HookRunReport>): HookRunReport => ({
   ...r,
 });
 
-test("only C# sources and MSBuild project files trigger a run", () => {
+test("C# sources, MSBuild and solution files, and project content are the file kinds that trigger a run", () => {
   for (const f of ["/r/A.cs", "/r/a.CS", "/r/P.csproj", "/r/Directory.Build.props", "/r/x.targets", "/r/S.sln", "/r/S.slnx"]) {
     assert.ok(isRelevantFile(f), f);
+    assert.equal(editKind(f), "code", f);
   }
-  for (const f of ["/r/README.md", "/r/app.json", "/r/x.ts", "/r/Dockerfile", "/r/a.csx"]) {
+  for (const f of ["/r/appsettings.json", "/r/App.config", "/r/Strings.resx", "/r/data.XML", "/r/Index.razor", "/r/Views/Home.cshtml"]) {
+    assert.ok(isRelevantFile(f), f);
+    assert.equal(editKind(f), "content", f);
+  }
+  for (const f of ["/r/README.md", "/r/x.ts", "/r/Dockerfile", "/r/a.csx", "/r/package.json", "/r/package-lock.json", "/r/tsconfig.app.json"]) {
     assert.ok(!isRelevantFile(f), f);
   }
   assert.equal(editedFile(JSON.parse(payload("/r/A.cs"))), "/r/A.cs");
   assert.equal(editedFile({ tool_name: "Bash", tool_input: { command: "ls" } }), undefined);
   assert.equal(editedFile(null), undefined);
+});
+
+test("the hook reacts to every kind the runner's project fallback handles (one shared list)", () => {
+  for (const ext of ["cs", "csproj", "props", "targets", "config", "resx", "json", "xml", "razor", "cshtml"]) {
+    assert.ok(FALLBACK_FILE_RE.test(`/r/src/Lib/x.${ext}`), ext);
+    assert.ok(isRelevantFile(`/r/src/Lib/x.${ext}`), ext);
+  }
+  assert.ok(!FALLBACK_FILE_RE.test("/r/S.sln"), "solutions are not a fallback input; the hook still runs for them");
+});
+
+test("project content runs only inside a .NET project; code as before; build output, node_modules and dot dirs never", () => {
+  const deps = {
+    repoRootOf: (f: string) => (f.startsWith("/r/") ? "/r" : f.startsWith("/home/u/.claude/worktrees/w/") ? "/home/u/.claude/worktrees/w" : undefined),
+    inProject: (f: string) => f.includes("/src/"),
+  };
+  assert.ok(shouldRunFor("/r/src/Web/appsettings.json", deps));
+  assert.ok(shouldRunFor("/r/src/Web/Pages/Index.cshtml", deps));
+  assert.ok(shouldRunFor("/home/u/.claude/worktrees/w/src/Web/appsettings.json", deps), "dot dirs above the repo root do not count");
+  assert.ok(!shouldRunFor("/r/docs/data.json", deps), "content outside every project");
+  assert.ok(!shouldRunFor("/elsewhere/src/x.json", deps), "content outside any repository");
+  assert.ok(!shouldRunFor("/r/src/Web/package.json", deps), "JavaScript toolchain json");
+  assert.ok(!shouldRunFor("/r/src/Web/ClientApp/tsconfig.json", deps));
+  assert.ok(!shouldRunFor("/r/src/Web/ClientApp/node_modules/x/data.json", deps));
+  assert.ok(!shouldRunFor("/r/src/Web/bin/Debug/net8.0/appsettings.json", deps));
+  assert.ok(!shouldRunFor("/r/src/Web/obj/project.assets.json", deps));
+  assert.ok(!shouldRunFor("/r/src/.claude/settings.json", deps), "dot directories");
+  assert.ok(!shouldRunFor("/r/src/Web/.vscode/launch.json", deps));
+  assert.ok(shouldRunFor("/r/web/site.cs", deps), "code needs no project check, as before");
+  assert.ok(shouldRunFor("/elsewhere/A.cs", deps), "code outside a repository still runs (and reports not verified)");
+  assert.ok(!shouldRunFor("/r/src/obj/Gen.cs", deps), "build output");
+  assert.ok(shouldRunFor("/r/.build/Tools.cs", deps), "code in a dot directory keeps running, as before");
+  assert.equal(editKind("/home/u/bin/repo/src/Web/appsettings.json", "/home/u/bin/repo"), "content", "bin above the root does not count");
+});
+
+test("project content inside a project runs; stray json and tool settings do not even start a run", async () => {
+  const seen: string[] = [];
+  const runImpact: RunImpact = async (file) => {
+    seen.push(file);
+    return report({ status: "not-verified", reason: "no-map" });
+  };
+  const opts = { runImpact, repoRootOf: (f: string) => (f.startsWith("/repo/") ? "/repo" : undefined), inProject: (f: string) => f.startsWith("/repo/src/") };
+  for (const f of ["/repo/package.json", "/repo/.claude/settings.json", "/repo/docs/openapi.json", "/repo/src/Web/package.json", "/repo/src/Web/bin/x.json"]) {
+    const res = await claudeCodeHook(payload(f), opts);
+    assert.deepEqual(res, { code: 0, stdout: "", stderr: "" }, f);
+  }
+  assert.deepEqual(seen, [], "no run, so no no-map note either");
+  const res = await claudeCodeHook(payload("src/Web/appsettings.json"), opts);
+  assert.deepEqual(seen, [path.resolve("/repo", "src/Web/appsettings.json")]);
+  assert.match(JSON.parse(res.stdout).hookSpecificOutput.additionalContext, /edit to src\/Web\/appsettings\.json was not verified \(no-map/);
+});
+
+test("the real file system: a project file anywhere above the edit, up to the repository root", async () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "impact-hook-kinds-")));
+  try {
+    fs.mkdirSync(path.join(root, ".git"));
+    fs.mkdirSync(path.join(root, "src", "Web", "Resources"), { recursive: true });
+    fs.mkdirSync(path.join(root, "docs"));
+    fs.writeFileSync(path.join(root, "Shop.sln"), "");
+    fs.writeFileSync(path.join(root, "src", "Web", "Web.csproj"), "<Project />");
+    const seen: string[] = [];
+    const runImpact: RunImpact = async (file) => {
+      seen.push(file);
+      return report({ status: "nothing-affected" });
+    };
+    const at = (...p: string[]) => path.join(root, ...p);
+    for (const f of [at("src", "Web", "appsettings.json"), at("src", "Web", "Resources", "Strings.resx")]) {
+      await claudeCodeHook(payload(f, { cwd: root }), { runImpact });
+    }
+    for (const f of [at("docs", "data.json"), at("global.xml"), at("package.json")]) {
+      await claudeCodeHook(payload(f, { cwd: root }), { runImpact });
+    }
+    assert.deepEqual(seen, [at("src", "Web", "appsettings.json"), at("src", "Web", "Resources", "Strings.resx")], "a solution alone does not make content relevant");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("an irrelevant edit returns at once without running anything", async () => {

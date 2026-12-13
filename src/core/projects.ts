@@ -179,7 +179,7 @@ export function testProjects(graph: ProjectGraph): ProjectInfo[] {
  * project skipped its rebuild, and the test compared against the STALE
  * fixture in the build output while a direct `dotnet test` in the working
  * tree passed (#43). The list is intentionally a superset of the build-
- * relevant set in runner.ts (FALLBACK_FILE_RE): extra extensions cost a
+ * relevant set in editKinds.ts (FALLBACK_FILE_RE): extra extensions cost a
  * cheap incremental no-op rebuild at worst, a missed one costs a red lie.
  */
 const STAMP_FILE_RE =
