@@ -5,6 +5,19 @@ scaffolded large .NET solution and times the operations a user feels on a big
 repo. All tuning work in this repo must measure with this harness before/after
 and keep only meaningful wins.
 
+Three entry points:
+
+| script | what it is for |
+|--------|----------------|
+| `bench.mjs` | steady-state operations in a live session (map build, edit cycle, refresh); compare with `compare.mjs` |
+| `startup.mjs` | a REOPENED session, phase by phase, plus its first two saves; compare with `compare-startup.mjs` |
+| `smoke.mjs` | pass/fail guard on the small fixture, run by CI (`npm run bench:smoke`); see [Smoke guard](#smoke-guard) |
+
+Both benches record process counts next to milliseconds (`spawns.mjs` wraps
+`child_process` before the product code loads): how many `dotnet` / `git`
+processes a phase started. On a shared machine the counts are the part of the
+output that is reproducible.
+
 ## Fixture
 
 `scaffold.mjs` generates a solution with **simple code, complex impact**:
@@ -78,3 +91,52 @@ steady-state; reported `steady_median_ms` uses passes 2+.
 | `resync` | per-save `prepare()` with one dirty file |
 | `edit_cycle` | N real method-body edits through the fast path (per-edit wall time, fastpath hits) |
 | `refreshPending_2` | classic-coverage refresh of 2 classes |
+
+## Startup bench
+
+`startup.mjs` mirrors `extension.ts` `activate()` for a repo Impact has already
+seen (the header of the file lists the phases). It needs warm caches, so run
+`bench.mjs` once first:
+
+```bash
+node bench/scaffold.mjs /tmp/fixture large
+node bench/bench.mjs   --root /tmp/fixture --runs 1 --edits 1          # warm the caches
+node bench/startup.mjs --root /tmp/fixture --label before --runs 5 --out /tmp/startup-before.json
+# ...switch branch, npm run compile...
+node bench/startup.mjs --root /tmp/fixture --label after  --runs 5 --out /tmp/startup-after.json
+node bench/compare-startup.mjs /tmp/startup-before.json /tmp/startup-after.json
+```
+
+`compare-startup.mjs` prints two Markdown tables for the PR body: phase medians
+(sessions 2..N) with a noise/faster/SLOWER verdict, and the counts (dotnet
+processes before ready, classes missing from the map, files reported changed
+while closed, fast-path hits per save). A count that moved is a behaviour
+change; a millisecond delta under 5% or 5 ms is reported as noise.
+
+## Smoke guard
+
+```bash
+npm run bench:smoke          # compile + node bench/smoke.mjs
+```
+
+Scaffolds the small fixture into a temp directory with its own cache root
+(`IMPACT_CACHE_DIR`), runs `bench.mjs --runs 2 --edits 3` and
+`startup.mjs --runs 3`, then checks behaviour:
+
+- both benches exit 0; every edit and save passes
+- every edit after the warm-up takes the fast path and starts no `dotnet`
+  process
+- `buildMap` on an unchanged tree neither builds nor recomputes the static map
+- a warm reopen (sessions 2..N) starts no `dotnet` process before it is ready,
+  finds the map complete (`buildMap` skipped), reports no changes while closed,
+  and builds the same tree as session 1
+- the second save of every session takes the fast path
+- three ceilings set roughly 10x above what a loaded machine measures (warm
+  reopen ready, unchanged `buildMap`, steady edit cycle): they catch a warm
+  path falling back to a build, not drift
+
+Results land in `bench/results/smoke/` (`bench.json`, `startup.json`,
+`smoke.json`); CI uploads them as the `bench-smoke` artifact. `--keep` leaves
+the temp directory for inspection. If a tuning PR legitimately changes one of
+these facts (say, a warm-up that deliberately starts hosts before ready), change
+the check in `smoke.mjs` in the same PR and say why.

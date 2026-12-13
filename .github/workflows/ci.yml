@@ -8,6 +8,7 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-node@v5
@@ -15,6 +16,16 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
+      # Pin the .NET 10 SDK in its own root: hosted runners now default to
+      # SDK 11, under which the suite and the benches hang (first seen
+      # 2026-12-13, on master as well). A separate install dir keeps the
+      # preinstalled SDKs invisible to `dotnet --list-sdks`.
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+        env:
+          DOTNET_INSTALL_DIR: /home/runner/.dotnet-10
+      - run: dotnet --list-sdks
       - run: npm test
       - name: Package VSIX
         run: npx --yes @vscode/vsce package
@@ -22,4 +33,36 @@ jobs:
         with:
           name: vsix
           path: "*.vsix"
+          retention-days: 14
+
+  # Functional guard for the performance paths (docs/perf-testing.md): runs
+  # both benches on the small scaffold fixture and fails on behaviour, e.g. a
+  # warm reopen that starts a dotnet process or an edit that misses the fast
+  # path. It does not compare milliseconds.
+  bench-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      # Pin the .NET 10 SDK in its own root: hosted runners now default to
+      # SDK 11, under which the suite and the benches hang (first seen
+      # 2026-12-13, on master as well). A separate install dir keeps the
+      # preinstalled SDKs invisible to `dotnet --list-sdks`.
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 10.0.x
+        env:
+          DOTNET_INSTALL_DIR: /home/runner/.dotnet-10
+      - run: dotnet --list-sdks
+      - run: npm run bench:smoke
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: bench-smoke
+          path: bench/results/smoke/
           retention-days: 14
