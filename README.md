@@ -41,6 +41,26 @@ Every run logs an honest timing line to the *Impact* output channel:
 can't be used (a changed public signature, a rude edit), it says exactly why
 and falls back to a minimal rebuild.
 
+## Performance
+
+Measured with `bench/startup.mjs` (medians; see `docs/perf-testing.md`).
+
+| | 0.4.9 | 0.5.0 |
+|---|---:|---:|
+| Reopen a repo after a session of edits (18 projects, 2,767 tests) | 6.8 s | 0.4 s |
+| Reopen after a test file changed while closed (same repo) | 6.0 s | 3.3 s |
+| Second save of a session (same repo) | 7.0 s | 3.3 s |
+| Second save of a session (11-project fixture, 120 tests) | 2.6 s | 0.5 s |
+
+How it compares (other tools' rows are from their own listings, December 2026):
+
+| | Runs in VS Code | Runs only affected tests | Price |
+|---|---|---|---|
+| Impact | yes | yes | free, MIT |
+| NCrunch | no (Visual Studio, Rider) | yes | $159 / $289 per seat |
+| Visual Studio Live Unit Testing | no (Enterprise, Windows) | yes | $250 per user per month |
+| `dotnet watch test` | terminal | no (whole project) | free |
+
 ## Getting started
 
 1. Install [Impact](https://marketplace.visualstudio.com/items?itemName=crimsonmartin.impact)
