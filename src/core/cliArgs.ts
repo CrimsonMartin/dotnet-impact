@@ -6,16 +6,18 @@ export interface ParsedArgs {
   errors: string[];
 }
 
-const VALUE_FLAGS = new Set(["--base", "--parallel", "--format"]);
-const BOOL_FLAGS = new Set(["--staged", "--refresh", "--if-missing", "--ci"]);
+const VALUE_FLAGS = new Set(["--base", "--parallel", "--format", "--stale-days", "--max-size-gb"]);
+const BOOL_FLAGS = new Set(["--staged", "--refresh", "--if-missing", "--ci", "--dry-run"]);
 
 const COMMAND_FLAGS: Record<string, string[]> = {
   "build-map": ["--refresh", "--parallel", "--if-missing"],
   affected: ["--base", "--staged", "--format"],
   run: ["--base", "--staged", "--ci"],
   status: [],
+  // `impact cache <status|prune|clear>`: the subcommand arrives as a positional.
+  cache: ["--dry-run", "--stale-days", "--max-size-gb"],
 };
-const FILE_COMMANDS = new Set(["affected", "run"]);
+const FILE_COMMANDS = new Set(["affected", "run", "cache"]);
 
 /** Output formats `affected` can emit; "lines" is the default line-per-item form. */
 export const AFFECTED_FORMATS = ["lines", "json"] as const;

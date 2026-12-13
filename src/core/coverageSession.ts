@@ -277,7 +277,8 @@ function dotnetEnv(): NodeJS.ProcessEnv | undefined {
   return { DOTNET_ROOT: dir, PATH: `${dir}${path.delimiter}${process.env.PATH ?? ""}` };
 }
 
-function hash(s: string): string {
+/** Directory name of the instrumented copy under coverage-warm/bin for a built output dir. */
+export function hash(s: string): string {
   let h = 0;
   for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) | 0;
   return (h >>> 0).toString(16);
