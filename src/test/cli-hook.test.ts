@@ -1,0 +1,155 @@
+import * as assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { test } from "node:test";
+import { claudeCodeHook, editedFile, hookOutputFor, HookRunReport, isRelevantFile, parseReport, RunImpact } from "../core/cliHook";
+
+/**
+ * `impact hook claude-code`: the PostToolUse payload in, Claude Code's hook
+ * output contract out (https://code.claude.com/docs/en/hooks). The run
+ * itself is injected; the last tests drive the real command as Claude Code
+ * would, through stdin.
+ */
+
+const CLI = path.join(__dirname, "..", "cli.js");
+
+const payload = (file: string, extra: Record<string, unknown> = {}) =>
+  JSON.stringify({
+    session_id: "abc123",
+    transcript_path: "/tmp/t.jsonl",
+    cwd: "/repo",
+    permission_mode: "default",
+    hook_event_name: "PostToolUse",
+    tool_name: "Edit",
+    tool_input: { file_path: file, old_string: "a", new_string: "b" },
+    tool_response: { filePath: file, success: true },
+    tool_use_id: "toolu_01",
+    ...extra,
+  });
+
+const report = (r: Partial<HookRunReport>): HookRunReport => ({
+  schema: 1,
+  status: "passed",
+  summary: { passed: 3, failed: 0, skipped: 0, durationMs: 1200 },
+  failures: [],
+  buildErrors: [],
+  ...r,
+});
+
+test("only C# sources and MSBuild project files trigger a run", () => {
+  for (const f of ["/r/A.cs", "/r/a.CS", "/r/P.csproj", "/r/Directory.Build.props", "/r/x.targets", "/r/S.sln", "/r/S.slnx"]) {
+    assert.ok(isRelevantFile(f), f);
+  }
+  for (const f of ["/r/README.md", "/r/app.json", "/r/x.ts", "/r/Dockerfile", "/r/a.csx"]) {
+    assert.ok(!isRelevantFile(f), f);
+  }
+  assert.equal(editedFile(JSON.parse(payload("/r/A.cs"))), "/r/A.cs");
+  assert.equal(editedFile({ tool_name: "Bash", tool_input: { command: "ls" } }), undefined);
+  assert.equal(editedFile(null), undefined);
+});
+
+test("an irrelevant edit returns at once without running anything", async () => {
+  let called = false;
+  const runImpact: RunImpact = async () => {
+    called = true;
+    return report({});
+  };
+  const res = await claudeCodeHook(payload("/repo/README.md"), { runImpact });
+  assert.deepEqual(res, { code: 0, stdout: "", stderr: "" });
+  const bash = await claudeCodeHook(JSON.stringify({ hook_event_name: "PostToolUse", tool_name: "Bash", tool_input: { command: "rm x.cs" } }), { runImpact });
+  assert.equal(bash.stdout, "");
+  assert.equal(called, false);
+});
+
+test("the edited file is passed as the single positional, with the time budget", async () => {
+  const seen: Array<{ file: string; timeoutS: number; cwd: string; daemon?: boolean }> = [];
+  const runImpact: RunImpact = async (file, opts) => {
+    seen.push({ file, ...opts });
+    return report({ status: "nothing-affected", summary: { passed: 0, failed: 0, skipped: 0, durationMs: 5 } });
+  };
+  const res = await claudeCodeHook(payload("src/Lib/A.cs"), { runImpact, timeoutS: 90 });
+  assert.equal(res.code, 0);
+  assert.equal(res.stdout, "", "nothing affected: nothing to tell the agent");
+  assert.deepEqual(seen, [{ file: path.resolve("/repo", "src/Lib/A.cs"), timeoutS: 90, cwd: path.resolve("/repo", "src/Lib"), daemon: true }]);
+  await claudeCodeHook(payload("src/Lib/A.cs"), { runImpact, timeoutS: 90, daemon: false });
+  assert.equal(seen[1].daemon, false, "--no-daemon reaches the run");
+});
+
+test("failures block with a compact summary next to the tool result", async () => {
+  const r = report({
+    status: "failed",
+    summary: { passed: 8, failed: 2, skipped: 1, durationMs: 4000 },
+    failures: [
+      { test: "Lib.Tests.ATests.Adds", class: "Lib.Tests.ATests", message: "Assert.Equal() Failure\n  Expected: 3\n  Actual:   4", file: "tests/T/ATests.cs", line: 12 },
+      { test: "Lib.Tests.ATests.Subtracts", class: "Lib.Tests.ATests", message: "boom" },
+    ],
+  });
+  const res = await claudeCodeHook(payload("/repo/src/Lib/A.cs"), { runImpact: async () => r });
+  assert.equal(res.code, 0, "JSON output is only read on exit 0");
+  const out = JSON.parse(res.stdout);
+  assert.equal(out.decision, "block");
+  assert.equal(
+    out.reason,
+    "impact: 2 of 11 affected test(s) failed after the edit to src/Lib/A.cs.\n" +
+      "- Lib.Tests.ATests.Adds (tests/T/ATests.cs:12): Assert.Equal() Failure Expected: 3 Actual: 4\n" +
+      "- Lib.Tests.ATests.Subtracts: boom"
+  );
+});
+
+test("build errors block; long lists are capped", () => {
+  const errs = Array.from({ length: 20 }, (_, i) => ({ file: "src/Lib/A.cs", line: i + 1, column: 5, code: "CS1002", message: "; expected" }));
+  const out = hookOutputFor(report({ status: "build-failed", buildErrors: errs }), "src/Lib/A.cs")!;
+  assert.equal(out.decision, "block");
+  assert.match(out.reason!, /^impact: the build failed after the edit to src\/Lib\/A\.cs; affected tests did not run\./);
+  assert.match(out.reason!, /- src\/Lib\/A\.cs\(1,5\): CS1002 ; expected/);
+  assert.match(out.reason!, /- … 5 more$/);
+});
+
+test("passes and not-verified runs add context without blocking", () => {
+  const pass = hookOutputFor(report({}), "A.cs")!;
+  assert.equal(pass.decision, undefined);
+  assert.equal(pass.hookSpecificOutput!.hookEventName, "PostToolUse");
+  assert.equal(pass.hookSpecificOutput!.additionalContext, "impact: 3 affected test(s) passed after the edit to A.cs.");
+  const nv = hookOutputFor(report({ status: "not-verified", reason: "no-map", detail: "no impact map yet" }), "A.cs")!;
+  assert.equal(nv.decision, undefined);
+  assert.match(nv.hookSpecificOutput!.additionalContext, /not verified \(no-map: no impact map yet\)\. .*impact build-map.* No tests ran/);
+});
+
+test("parseReport takes the report line even after progress output", () => {
+  assert.equal(parseReport('running 3 classes\n{"schema":1,"status":"passed"}\n')!.status, "passed");
+  assert.equal(parseReport("not json"), undefined);
+  assert.equal(parseReport('{"other":1}'), undefined);
+});
+
+test("impact hook claude-code as a process: irrelevant file is a silent exit 0, bad stdin exits 1", () => {
+  const quiet = spawnSync(process.execPath, [CLI, "hook", "claude-code"], { input: payload("/repo/README.md"), encoding: "utf8" });
+  assert.equal(quiet.status, 0, quiet.stderr);
+  assert.equal(quiet.stdout, "");
+  const bad = spawnSync(process.execPath, [CLI, "hook", "claude-code"], { input: "not json", encoding: "utf8" });
+  assert.equal(bad.status, 1);
+  assert.match(bad.stderr, /stdin is not the hook JSON/);
+  const usage = spawnSync(process.execPath, [CLI, "hook", "cursor"], { input: "{}", encoding: "utf8" });
+  assert.equal(usage.status, 2);
+});
+
+test("impact hook claude-code as a process: a run that cannot verify reports it without blocking", () => {
+  // A .cs file outside any git repository: the run cannot happen.
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "impact-hook-"));
+  try {
+    const file = path.join(dir, "A.cs");
+    fs.writeFileSync(file, "class A {}");
+    const res = spawnSync(process.execPath, [CLI, "hook", "claude-code", "--timeout", "30", "--no-daemon"], {
+      input: payload(file, { cwd: dir }),
+      encoding: "utf8",
+      timeout: 120_000,
+    });
+    assert.equal(res.status, 0, res.stderr);
+    const out = JSON.parse(res.stdout);
+    assert.equal(out.decision, undefined);
+    assert.match(out.hookSpecificOutput.additionalContext, /was not verified/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

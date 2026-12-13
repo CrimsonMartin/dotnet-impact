@@ -10,6 +10,8 @@
  *   impact status
  *   impact doctor [--format text|json]                              why a run was not verified
  *   impact cache <status|prune|clear> [--dry-run]                  cache usage / cleanup (core/cacheCli.ts)
+ *   impact init [--claude-code] [--git-hook <kind>] ... [--dry-run] hooks/agents setup (core/cliInit.ts)
+ *   impact hook claude-code                                        Claude Code hook, JSON on stdin (core/cliHook.ts)
  *
  * Selection (CLI-only; the extension keeps its own save-driven path):
  *   file args     exactly those files — lint-staged / pre-commit pass staged
@@ -42,6 +44,7 @@ import { runCacheCommand } from "./core/cacheCli";
 import { recordCacheUse, releaseCacheUse } from "./core/cachePrune";
 import { cliChangeSet } from "./core/changeset";
 import { parseCliArgs, secondsValue, validateCommandArgs } from "./core/cliArgs";
+import { extraCommand } from "./core/cliExtra";
 import {
   exitCodeFor,
   notVerified,
@@ -60,7 +63,10 @@ const USAGE =
   "[--base <ref>] [--staged] [--refresh] [--parallel <n>] " +
   "[--if-missing] [--format lines|text|json] [--strict] [--timeout <s>] [--wait-lock <s>] [--daemon|--no-daemon]\n" +
   "       impact cache <status|prune|clear> [--dry-run] [--stale-days <n>] [--max-size-gb <n>]\n" +
-  "       impact serve [--idle-minutes <n>] [--detach|--stop|--status]";
+  "       impact serve [--idle-minutes <n>] [--detach|--stop|--status]\n" +
+  "       impact init [--git-hook pre-commit|pre-push] [--lint-staged] [--pre-commit-config]\n" +
+  "                   [--claude-code] [--agents-md] [--ci github] [--dry-run] [--force]\n" +
+  "       impact hook claude-code [--timeout <seconds>] [--no-daemon]";
 
 /** Default wait for the shadow lock, as before --wait-lock existed. */
 const DEFAULT_WAIT_LOCK_S = 10;
@@ -330,6 +336,8 @@ async function runCommand(
 
 async function main(): Promise<number> {
   const argv = process.argv.slice(2);
+  const extra = extraCommand(argv); // init, hook (core/cliExtra.ts)
+  if (extra) return extra;
   const parsed = parseCliArgs(argv);
   const argErrors = [...parsed.errors, ...validateCommandArgs(parsed)];
   if (argErrors.length > 0) {
