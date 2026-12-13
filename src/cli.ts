@@ -364,6 +364,10 @@ async function main(): Promise<number> {
   // impact serve (src/core/serve, docs/serve.md): the daemon itself.
   if (parsed.command === "serve") {
     if (!repoRoot) throw new Error(repoError ?? "not inside a git repository");
+    // The daemon shuts down gracefully on its own signal handlers (removes
+    // serve.json and its socket, disposes children); the CLI's
+    // kill-and-exit default must not pre-empt that.
+    if (!["--detach", "--stop", "--status"].some((f) => parsed.flags.has(f))) onSignal = () => undefined;
     return runServeCommand(parsed, repoRoot);
   }
   if (!["build-map", "affected", "run", "status"].includes(parsed.command ?? "")) {

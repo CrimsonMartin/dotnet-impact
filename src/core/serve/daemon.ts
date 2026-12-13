@@ -472,7 +472,11 @@ export class ServeDaemon {
         const t1 = Date.now();
         while (descendants().length > 0 && Date.now() - t1 < 3_000) await new Promise((r) => setTimeout(r, 100));
         const killed = killDescendants();
-        if (killed > 0) this.log(`serve: killed ${killed} leftover child process(es)`);
+        if (killed > 0) {
+          this.log(`serve: killed ${killed} leftover child process(es)`);
+          const t2 = Date.now();
+          while (descendants().length > 0 && Date.now() - t2 < 2_000) await new Promise((r) => setTimeout(r, 50));
+        }
       }
       releaseCacheUse(this.repoRoot);
       this.releaseServeLock?.();

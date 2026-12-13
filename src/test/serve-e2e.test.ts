@@ -147,6 +147,9 @@ test("impact serve end to end: identical results, foreign runs noticed, clean ex
     const t2 = Date.now();
     while (alive(daemonPid) && Date.now() - t2 < 30_000) await new Promise((r) => setTimeout(r, 100));
     assert.equal(alive(daemonPid), false);
+    // SIGKILLed grandchildren can linger a moment as zombies until reaped.
+    const t3 = Date.now();
+    while (kids.some(alive) && Date.now() - t3 < 10_000) await new Promise((r) => setTimeout(r, 100));
     for (const k of kids) assert.equal(alive(k), false, `child ${k} outlived the daemon`);
     assert.equal(readServeInfo(root), null);
     daemonPid = 0;
