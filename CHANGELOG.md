@@ -25,6 +25,14 @@
   tests ran through `dotnet test --no-build`, on the dll from before the
   edit. A hot-patched run that would execute anywhere but in a patched host
   is now rebuilt and run again.
+- Fix (stale green): a build superseded mid-compile (a newer save, a save
+  preempting the startup warm-up) was killed, but the compile it had started
+  finished on its own in the MSBuild/compiler server and wrote its assembly
+  seconds later, from the sources as they were before the newer save. The
+  next build found that output newer than the edited source, skipped the
+  compile, and the tests ran the previous edit. A build in flight is now
+  allowed to finish; the newer save waits for it (at most the rest of one
+  project's build) instead of racing it.
 - Fix: a build of one part of the solution reset the hot-patch state while
   testhosts outside that build still held earlier patches; the next patch for
   them was computed against a baseline they were not running

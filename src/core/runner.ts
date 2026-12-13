@@ -1042,6 +1042,16 @@ export class Runner {
     } catch {
       /* fresh */
     }
+    // A build in flight is never killed when the run is superseded: it is
+    // allowed to finish, and the abort takes effect before the next project.
+    // Killing the msbuild client does not stop the compile it started — the
+    // MSBuild server and the compiler server carry on — and that orphaned
+    // compile writes its output seconds later, built from the sources as they
+    // were BEFORE the superseding save. An output newer than the edited
+    // source is exactly what msbuild reads as "up to date": the next build
+    // skips the compile and the tests run the previous edit, green. Waiting
+    // costs the superseding save at most the rest of one project's build;
+    // the shadow is not synced again until this returns.
     const built: Array<{ info: ProjectInfo; relKey: string; binlog: string }> = [];
     for (const info of order) {
       if (signal?.aborted) return false;
@@ -1063,9 +1073,10 @@ export class Runner {
               `-bl:${binlog}`,
             ],
             this.shadow!.dir,
-            10 * 60 * 1000,
-            signal
+            10 * 60 * 1000
+            // Deliberately not abortable: see above the loop.
           );
+      if (signal?.aborted) return false;
       if (res.code !== 0) {
         // The raw compiler output used to be silently discarded here; keep it
         // in the log and turn its errors into editor diagnostics.
@@ -1849,8 +1860,9 @@ export class Runner {
           "dotnet",
           ["build", this.shadowPath(path.join(this.repoRoot, rel)), "--nologo", "--verbosity", "quiet"],
           this.shadow!.dir,
-          10 * 60 * 1000,
-          signal
+          10 * 60 * 1000
+          // Not abortable, like the minimal build: a killed build's compile
+          // finishes on its own and passes for an up-to-date output.
         );
         if (res.code !== 0 && !signal?.aborted) {
           ok = false;
