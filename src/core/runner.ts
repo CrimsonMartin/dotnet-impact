@@ -1326,6 +1326,12 @@ export class Runner {
       ...fallbackRel.map((rel) => ({ rel, filter: undefined })),
     ]);
 
+    // After a hot patch the dlls on disk are OLDER than the code under test:
+    // only the patched hosts hold it. Anything that would run this
+    // invocation in a fresh process (a session that is gone, the dotnet-test
+    // fallback) must not; the whole run is redone on the build path instead.
+    const patchedOnly = fastPatched && (this.hotpatch?.generation ?? 0) > 0;
+    let unpatchedProcess = "";
     const runInvocation = async (inv: { rel: string; filter?: string; classes?: string[] }) => {
       const skips = this.buildFailureSkips(failedBuildRels, inv.rel, inv.classes);
       if (skips) {
@@ -1359,6 +1365,10 @@ export class Runner {
               output: results.map((r) => r.output).join(""),
             };
           }
+        }
+        if (patchedOnly) {
+          unpatchedProcess ||= `${info.name} lost its warm session`;
+          return { ok: true, outcomes: [], output: "" };
         }
         this.logSink(
           `${info.name}: MTP project — no warm session; running its Testing.Platform app per invocation`
@@ -1407,6 +1417,10 @@ export class Runner {
           };
         }
       }
+      if (patchedOnly) {
+        unpatchedProcess ||= `${info?.name ?? inv.rel} lost its warm testhost`;
+        return { ok: true, outcomes: [], output: "" };
+      }
       return this.dotnetTest(
         this.shadowPath(path.join(this.repoRoot, inv.rel)),
         [...(inv.filter ? ["--filter", inv.filter] : []), "--no-build"],
@@ -1431,6 +1445,20 @@ export class Runner {
           }
         })
       );
+    }
+
+    // Same rule for a host the test platform replaced on its own (the old
+    // one crashed or was killed): it registered after the delta went out.
+    if (patchedOnly && !signal?.aborted) {
+      unpatchedProcess ||= this.hotpatch!.unpatchedHost() ?? "";
+      if (unpatchedProcess) {
+        this.logSink(
+          `${unpatchedProcess} after a hot patch — its results would come from the dlls on disk; ` +
+            `rebuilding and running again`
+        );
+        this.hotpatch!.reset(); // ends the epoch and releases every host
+        return this.runAffected({ ...affected, changedFiles: [] }, signal, onPartial);
+      }
     }
 
     const now = Date.now();
