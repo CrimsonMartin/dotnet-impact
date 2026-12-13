@@ -21,7 +21,10 @@ impact serve [--idle-minutes N]   # foreground (logs to stderr); Ctrl-C stops it
 
 Nothing starts a daemon unless you ask: `impact serve`, or
 `impact run --daemon` (or `IMPACT_DAEMON=1`), which starts one detached when
-none is running. `--no-daemon` or `IMPACT_NO_DAEMON=1` makes a run ignore a
+none is running and the run needs one: a run decided before the shadow lock
+(no impact map, which also covers a repo with no .NET test projects; nothing
+affected; no dotnet; no commits) runs in-process and starts nothing, since a
+daemon would only sit idle. `--no-daemon` or `IMPACT_NO_DAEMON=1` makes a run ignore a
 running daemon. `impact affected` never uses the daemon: it only reads the
 map, which costs the same in either process.
 
@@ -115,9 +118,9 @@ The daemon runs its own fleet of testhosts (registration dir
 process ever pushes a delta into the other's hosts. The two share the shadow
 worktree, serialized by the shadow lock, and the daemon drops its warm state
 whenever the extension had the shadow in between (see above). The extension
-does not check the hand-over stamp yet: after a daemon or CLI build it keeps
-its own hot-patch epoch, exactly as it does after a plain `impact run`
-today.
+makes the same check before each test run: when the daemon, a CLI run or
+`build-map` held the shadow lock since its previous run, it releases its
+warm testhosts and hot-patch state, and that run builds.
 
 ## Lifecycle
 

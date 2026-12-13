@@ -8,7 +8,7 @@
  *   impact serve --status                                pid, uptime, runs, resident memory
  */
 import { ParsedArgs } from "../cliArgs";
-import { executeRun, ExecuteRunOptions, RunReport } from "../cliRun";
+import { executeRun, ExecuteRunOptions, planRun, RunPlan, RunReport } from "../cliRun";
 import type { Runner } from "../runner";
 import { daemonStatus, delegateRun, discover, startDetached, stopDaemon } from "./client";
 import { runDaemon } from "./daemon";
@@ -114,18 +114,32 @@ export function daemonBypassed(parsed: ParsedArgs): boolean {
  * itself. Auto-start only when asked (--daemon or IMPACT_DAEMON=1).
  */
 export async function executeRunServed(parsed: ParsedArgs, runner: Runner, opts: ExecuteRunOptions): Promise<RunReport> {
+  // Planned only when a daemon would be auto-started, and then reused by the
+  // in-process run: the selection is never computed twice.
+  let plan: RunPlan | undefined;
+  const planProgress: string[] = []; // printed only if the plan is what runs
   if (!daemonBypassed(parsed)) {
     const autoStart = parsed.flags.has("--daemon") || process.env.IMPACT_DAEMON === "1";
-    const served = await delegateRun(runner.repoRoot, opts, { autoStart, idleMinutes: DEFAULT_IDLE_MINUTES }).catch(
-      (e: Error) => {
-        process.stderr.write(`impact: daemon unavailable (${e.message}); running in-process\n`);
-        return null;
-      }
-    );
+    const served = await delegateRun(runner.repoRoot, opts, {
+      autoStart,
+      idleMinutes: DEFAULT_IDLE_MINUTES,
+      // A run decided before the shadow lock (no map, not a .NET repo or no
+      // test projects — both leave the map empty —, nothing affected, no
+      // dotnet, no commits) gives a daemon nothing to keep warm: don't
+      // start one to idle for 15 minutes.
+      worthStarting: async () => {
+        plan = await planRun(runner, { ...opts, onProgress: (l) => planProgress.push(l) });
+        return plan.kind === "needs-shadow";
+      },
+    }).catch((e: Error) => {
+      process.stderr.write(`impact: daemon unavailable (${e.message}); running in-process\n`);
+      return null;
+    });
     if (served) {
       for (const line of served.progress) opts.onProgress?.(line);
       return served.report;
     }
   }
-  return executeRun(runner, opts);
+  for (const line of planProgress) opts.onProgress?.(line);
+  return executeRun(runner, opts, plan);
 }

@@ -260,6 +260,11 @@ export async function startDetached(
 export interface DelegateOptions {
   /** Start a detached daemon when none is running (`run --daemon`). */
   autoStart: boolean;
+  /**
+   * Asked before auto-starting: false when a daemon could not serve this run
+   * anyway (no map, nothing affected, ...), so none is left idling.
+   */
+  worthStarting?: () => Promise<boolean>;
   idleMinutes?: number;
   /** Notes about the daemon itself (never results); default stderr. */
   note?: (s: string) => void;
@@ -295,7 +300,8 @@ export async function delegateRun(repoRoot: string, opts: ExecuteRunOptions, d: 
     note(`impact: daemon pid ${found.info.pid} is not answering; running in-process\n`);
     return null;
   }
-  if (!conn && d.autoStart) conn = await startDetached(repoRoot, { idleMinutes: d.idleMinutes });
+  if (!conn && d.autoStart && (!d.worthStarting || (await d.worthStarting())))
+    conn = await startDetached(repoRoot, { idleMinutes: d.idleMinutes });
   if (!conn) return null;
 
   const { signal, onProgress: _onProgress, ...wire } = opts;
