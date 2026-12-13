@@ -43,8 +43,17 @@ const label = get("--label", "run");
 const runs = Number(get("--runs", "4"));
 const out = get("--out", null);
 const noSaves = argv.includes("--no-saves");
+// Saves default to the scaffolded fixture's hot-edit target; a real repo
+// names its own harmless method-body edit: --edit-regex's match is replaced
+// by --replace with "%N" set to a fresh number.
+const editRel = get("--edit-file", "src/Core/Support.cs");
+const editRegex = new RegExp(get("--edit-regex", "x \\+ \\d+"));
+const editReplace = get("--replace", "x + %N");
+// Opt-in startup warm-up (dotnetImpact.warmStart): off unless asked for.
+const warmStart = argv.includes("--warm-start");
+const warmMaxHosts = Number(get("--warm-max-hosts", "4"));
 if (!root) {
-  console.error("usage: node bench/startup.mjs --root <fixtureDir> [--ext <repoDir>] [--label L] [--runs N] [--no-saves] [--out file]");
+  console.error("usage: node bench/startup.mjs --root <fixtureDir> [--ext <repoDir>] [--label L] [--runs N] [--no-saves] [--warm-start] [--trace] [--edit-file rel --edit-regex re --replace text] [--out file]");
   process.exit(2);
 }
 
@@ -112,17 +121,71 @@ function cachedDiscovery(repoRoot) {
   return cached;
 }
 
-const supportFile = path.join(root, "src/Core/Support.cs");
-const supportRel = "src/Core/Support.cs";
+const supportFile = path.join(root, editRel);
+const supportRel = editRel;
 let literal = 1000 + Math.floor(Math.random() * 100000);
-const setLiteral = (k) =>
-  fs.writeFileSync(supportFile, fs.readFileSync(supportFile, "utf8").replace(/x \+ \d+/, `x + ${k}`));
+const setLiteral = (k) => {
+  const before = fs.readFileSync(supportFile, "utf8");
+  const after = before.replace(editRegex, editReplace.replace("%N", String(k)));
+  if (after === before) throw new Error(`--edit-regex matched nothing (or changed nothing) in ${editRel}`);
+  fs.writeFileSync(supportFile, after);
+};
+
+/**
+ * Resident memory of everything this session left running: the process tree
+ * under this node process (session helper, vstest.console, testhosts, delta
+ * service), in MB by role. Linux only; elsewhere the record is omitted.
+ */
+function residentMemory() {
+  if (process.platform !== "linux") return undefined;
+  const procs = new Map();
+  for (const pid of fs.readdirSync("/proc").filter((d) => /^\d+$/.test(d))) {
+    try {
+      const stat = fs.readFileSync(`/proc/${pid}/stat`, "utf8");
+      const ppid = Number(stat.slice(stat.lastIndexOf(")") + 2).split(" ")[1]);
+      const rss = Number(/VmRSS:\s+(\d+)/.exec(fs.readFileSync(`/proc/${pid}/status`, "utf8"))?.[1] ?? 0);
+      const cmd = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").replace(/\0/g, " ");
+      procs.set(Number(pid), { ppid, rss, cmd });
+    } catch {
+      /* exited mid-walk */
+    }
+  }
+  const roleOf = (cmd) =>
+    /ImpactRunner\.dll/.test(cmd) ? "helper"
+    : /ImpactDeltas\.dll/.test(cmd) ? "delta_service"
+    : /vstest\.console/.test(cmd) ? "vstest_console"
+    : /testhost/.test(cmd) ? "testhost"
+    : /ImpactStaticMap/.test(cmd) ? "static_map"
+    : "other";
+  const mem = { total_mb: 0, processes: 0, by_role: {} };
+  const walk = (parent) => {
+    for (const [pid, p] of procs) {
+      if (p.ppid !== parent) continue;
+      const role = roleOf(p.cmd);
+      const mb = p.rss / 1024;
+      mem.total_mb += mb;
+      mem.processes++;
+      const r = (mem.by_role[role] ??= { count: 0, mb: 0 });
+      r.count++;
+      r.mb += mb;
+      walk(pid);
+    }
+  };
+  walk(process.pid);
+  mem.total_mb = Math.round(mem.total_mb);
+  for (const r of Object.values(mem.by_role)) r.mb = Math.round(r.mb);
+  return mem;
+}
 
 const sessions = [];
 for (let n = 1; n <= runs; n++) {
   const rec = { session: n };
   const logs = [];
-  const log = (m) => logs.push(m);
+  const logAt = [];
+  const log = (m) => {
+    logs.push(m);
+    logAt.push(performance.now());
+  };
   let runner;
   let hot;
   try {
@@ -155,10 +218,12 @@ for (let n = 1; n <= runs; n++) {
     rec.ready_ms =
       rec.ctor + rec.hot_init + rec.tree_cache + rec.prepare + rec.discoverAll + rec.tree_final + rec.buildMap + rec.startup_changes;
 
-    if (typeof runner.warmStart === "function") {
-      const warm = await timed(() => runner.warmStart());
+    if (warmStart && typeof runner.warmStart === "function") {
+      const warm = await timed(() => runner.warmStart({ maxHosts: warmMaxHosts }));
       rec.warm = warm.ms;
       rec.warm_result = warm.value;
+      await new Promise((r) => setTimeout(r, 1000));
+      rec.mem_after_warm = residentMemory();
     }
 
     if (!noSaves) {
@@ -173,17 +238,27 @@ for (let n = 1; n <= runs; n++) {
           return res;
         });
         const line = logs.slice(mark).find((m) => m.startsWith("timing:")) ?? "";
-        return { ms: t.ms, ok: t.value.ok, tests: t.value.outcomes.length, timing: line };
+        // Every log line of the save with its offset: the phase breakdown
+        // (helper ready, delta service ready, hotpatch decisions).
+        const t0 = performance.now() - t.ms;
+        const trace = logs
+          .slice(mark)
+          .map((m, i) => `+${Math.round(logAt[mark + i] - t0)}ms ${m.split("\n")[0].slice(0, 160)}`);
+        return { ms: t.ms, ok: t.value.ok, tests: t.value.outcomes.length, timing: line, trace };
       };
       const s1 = await save();
       rec.save_1 = s1.ms;
       rec.save_1_timing = s1.timing;
       rec.save_1_ok = s1.ok;
+      rec.save_1_trace = s1.trace;
       const s2 = await save();
       rec.save_2 = s2.ms;
       rec.save_2_timing = s2.timing;
       rec.save_2_ok = s2.ok;
+      rec.save_2_trace = s2.trace;
       rec.tests_per_save = s2.tests;
+      await new Promise((r) => setTimeout(r, 1000));
+      rec.mem_after_saves = residentMemory();
     }
   } finally {
     try { runner?.sessions?.dispose(true); } catch { /* gone */ }
@@ -196,6 +271,9 @@ for (let n = 1; n <= runs; n++) {
   );
   console.log(`session ${n}: ${JSON.stringify(flat)}`);
   if (rec.save_1_timing) console.log(`  save_1 ${rec.save_1_timing}\n  save_2 ${rec.save_2_timing}`);
+  if (argv.includes("--trace") && rec.save_1_trace) console.log("  " + rec.save_1_trace.join("\n  "));
+  if (rec.mem_after_warm) console.log(`  resident after warm-up: ${JSON.stringify(rec.mem_after_warm)}`);
+  if (rec.mem_after_saves) console.log(`  resident after saves: ${JSON.stringify(rec.mem_after_saves)}`);
   // Let the previous session's processes exit before the next one starts.
   await new Promise((r) => setTimeout(r, 2500));
 }
