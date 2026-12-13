@@ -16,7 +16,8 @@
   ignored) stayed out of the warm testhosts while tests kept passing on the
   old code. Impact now keeps its own record of what the binaries and the
   live hosts were made from; every file that differs joins the delta (or
-  forces a build), and its tests are selected with the next save. A save run
+  forces a build), and its tests are selected with the next save that runs
+  tests of the same projects. A save run
   pushed aside by an explicit or coverage run is run afterwards instead of
   being dropped.
 - Fix (stale green): with one testhost dead (killed, crashed) and others

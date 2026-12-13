@@ -681,8 +681,6 @@ export class Runner {
   }
 
   computeAffected(changedFiles: string[]): AffectedSet {
-    const graph = this.projectGraph();
-    const unknown: string[] = [];
     const rel = changedFiles
       .map((f) =>
         path.isAbsolute(f) ? toRepoRelative(this.repoRoot, f) : f.split(path.sep).join("/")
@@ -690,15 +688,29 @@ export class Runner {
       // Build outputs are never inputs; a repo without bin/obj gitignored must
       // not have generated files (obj/*.cs, deps.json, ...) drive selection.
       .filter((f) => !/(^|\/)(bin|obj)\//i.test(f));
+    const selected = this.selectFor(rel);
+    if (this.builtSources.size === 0) return selected;
     // Changes no run has accounted for yet are part of this change: files of
     // a build that failed, of a save whose run was pushed aside, or that
     // moved on disk without a save (see builtSources). Their tests have not
-    // seen them either.
-    if (this.builtSources.size > 0) {
-      const named = new Set(rel);
-      const testRels = testProjects(graph).map((p) => toRepoRelative(this.repoRoot, p.csproj));
-      for (const f of this.unaccountedChanges(testRels).files) if (!named.has(f)) rel.push(f);
+    // seen them either. Only within the reference closure of what this change
+    // runs anyway: the run will build or patch those files regardless, while
+    // a file left broken in an unrelated project must not drag its build
+    // into every save.
+    const testRels = new Set(selected.fallbackProjects.map((p) => toRepoRelative(this.repoRoot, p.csproj)));
+    for (const cls of selected.classes) {
+      const owner = this.map.entry(cls)?.csproj;
+      if (owner) testRels.add(owner);
     }
+    const named = new Set(rel);
+    const pending = this.unaccountedChanges(testRels).files.filter((f) => !named.has(f));
+    return pending.length > 0 ? this.selectFor([...rel, ...pending]) : selected;
+  }
+
+  /** Selection for repo-relative changed files: mapped classes plus project-level fallbacks. */
+  private selectFor(rel: string[]): AffectedSet {
+    const graph = this.projectGraph();
+    const unknown: string[] = [];
     const classes = this.map.affectedClasses(rel, unknown);
 
     // #31: learned binding edges extend STATIC rows at query time (measured
