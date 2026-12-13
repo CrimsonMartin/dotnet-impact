@@ -56,7 +56,7 @@ commit, which is the wrong default for an agent.
 
 Which files to pass:
 
-- after an edit: the files just edited (`impact run src/Shop/Cart.cs`);
+- after an edit: the files just edited (`impact run src/Shop/Cart.cs --daemon`);
 - before declaring work done: no files, which selects everything the branch
   changed plus uncommitted edits (`impact run --strict --format json`).
 
@@ -64,9 +64,25 @@ Selection is a bet on the impact map (see "Known blind spots" in the
 README). When a change is reflection- or configuration-driven, also run
 `dotnet test` on the project.
 
-<!-- TODO(cli/serve): once `impact serve` lands, recommend `impact run --daemon`
-     in every recipe below; it auto-starts the daemon and keeps test hosts
-     warm, so per-edit runs drop from a build + test run to a hot patch. -->
+## The daemon (`impact serve`)
+
+Per-edit runs are what `impact serve` exists for. `impact run --daemon` (or
+`IMPACT_DAEMON=1`) starts a per-repo daemon when none is running and hands
+the run to it; the daemon keeps warm test hosts and a hot-patch delta
+service, so a method-body edit comes back in about 0.4 s instead of a build
+plus `dotnet test` (2.7 s on the large bench fixture; the first daemon
+request pays about 7.5 s). Output, JSON and exit codes are those of an
+in-process run, and a daemon that cannot start or fails mid-run makes the
+CLI run in-process instead, within the same `--timeout`: never a result the
+daemon did not produce.
+
+The cost is memory: about 0.9 GB resident (daemon, delta service, session
+helper, one ~100 MB testhost per test project) until `impact serve --stop`
+or 15 idle minutes. `impact serve --status` shows it. Details:
+[serve.md](serve.md).
+
+Git hooks and CI do not start a daemon (a running one still serves their
+runs); only the agent recipes here use `--daemon`.
 
 ## Claude Code
 
@@ -87,7 +103,7 @@ writes two things:
          {
            "matcher": "Edit|MultiEdit|Write",
            "hooks": [
-             { "type": "command", "command": "impact hook claude-code --timeout 240", "timeout": 300 }
+             { "type": "command", "command": "impact hook claude-code --timeout 240", "timeout": 330 }
            ]
          }
        ]
@@ -102,7 +118,7 @@ writes two things:
 `impact hook claude-code` reads the hook input Claude Code writes to stdin
 and does nothing unless `tool_input.file_path` is a `.cs`, `.csproj`,
 `.props`, `.targets`, `.sln` or `.slnx` file. For those it runs
-`impact run <that file> --strict --format json --timeout <s> --wait-lock <s>`
+`impact run <that file> --strict --format json --timeout <s> --wait-lock <s> --daemon`
 and answers in the hook output format:
 
 - tests failed or the build broke: `{"decision": "block", "reason": "..."}`
@@ -115,8 +131,16 @@ and answers in the hook output format:
 It always exits 0 when it has a result, because Claude Code only reads hook
 JSON on exit 0; exit 1 means the hook itself failed (bad stdin) and is shown
 to the user, not the agent. The settings `timeout` is the hook's limit in
-seconds; impact's own `--timeout` is 60 s lower so impact reports the
-timeout instead of being killed.
+seconds; impact's own `--timeout` is 90 s lower (a timed-out run gets 45 s
+to wind down, then the hook still needs to answer), so impact reports the
+timeout instead of being killed. 240 s leaves ample room for the slow first
+request that starts the daemon and builds its helpers.
+
+The hook uses the daemon by default (see above): the first edit of a session
+starts it, the following ones are hot patches. To keep the ~0.9 GB free,
+install the hook without it: `impact init --claude-code --no-daemon` writes
+`impact hook claude-code --timeout 240 --no-daemon`, and every edit then
+pays an incremental build plus `dotnet test`.
 
 References (Claude Code hooks documentation,
 <https://code.claude.com/docs/en/hooks>, formerly
@@ -139,7 +163,7 @@ impact init --agents-md
 
 adds the same instructions, without the hook paragraph, as a marked section
 in `AGENTS.md`, the shared instructions file many coding agents read
-(<https://agents.md>). The agent runs `impact run <edited files> --strict --format json`
+(<https://agents.md>). The agent runs `impact run <edited files> --daemon --strict --format json`
 itself.
 
 ## Cursor, Copilot and other rule files
@@ -149,7 +173,7 @@ tool's rules file (`.cursor/rules/impact.mdc`, `.github/copilot-instructions.md`
 `.windsurfrules`, ...). The essential lines:
 
 ```markdown
-After editing C# or project files, run `impact run <edited files> --strict --format json`.
+After editing C# or project files, run `impact run <edited files> --daemon --strict --format json`.
 Before finishing, run `impact run --strict --format json`.
 Exit 0: verified. Exit 1: fix `failures` / `buildErrors`. Exit 3 (`not-verified`):
 no tests ran — `no-map` → `impact build-map`; `lock-busy` → retry; `timeout` → retry
@@ -162,3 +186,6 @@ Each `impact run` without a daemon is an incremental build of the affected
 projects plus a `dotnet test` of the affected classes in the shadow
 worktree: seconds to tens of seconds, depending on the solution. The first
 run on a repo (no map) costs a full build: do `impact build-map` up front.
+With the daemon, a method-body edit is a hot patch into warm test hosts
+(about 0.4 s); edits the hot patcher refuses take the build path inside the
+daemon (seconds).

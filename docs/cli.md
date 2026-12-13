@@ -7,16 +7,20 @@ shadow worktree (`~/.impact/<repo>-<hash>/shadow`, a detached git worktree of
 `HEAD` with your uncommitted files copied over).
 
 The CLI does not use warm test sessions or hot patching. Every run builds what
-changed and runs `dotnet test` on the affected projects.
+changed and runs `dotnet test` on the affected projects. The exception is
+opt-in: while `impact serve` runs for the repository, `impact run` hands its
+run to that daemon, which keeps warm sessions and hot-patches method-body
+edits, and returns the same report ([serve.md](serve.md)).
 
 ```
 impact build-map [--refresh] [--parallel <n>] [--if-missing]
 impact affected  [file ...] [--base <ref>] [--staged] [--format lines|json]
 impact run       [file ...] [--base <ref>] [--staged] [--strict|--ci]
-                 [--format text|json] [--timeout <s>] [--wait-lock <s>]
+                 [--format text|json] [--timeout <s>] [--wait-lock <s>] [--daemon|--no-daemon]
 impact status
 impact doctor    [--format text|json]
 impact cache     <status|prune|clear> [--dry-run] [--stale-days <n>] [--max-size-gb <n>]
+impact serve     [--idle-minutes <n>] [--detach|--stop|--status]
 ```
 
 Unknown flags, and flags a command doesn't take, are usage errors (exit 2).
@@ -167,7 +171,7 @@ line. This holds for every outcome, including usage errors (`reason:
 | `ranClasses` | mapped test classes selected |
 | `fallbackProjects` | test projects run in full because changed files aren't mapped |
 | `changedFiles` | the change set, repo-relative |
-| `fastPath` | `hit`, `miss` or `off` (whether the run was hot-patched). The CLI always reports `off`, and a host with warm sessions reports the others. It is absent when nothing was built. |
+| `fastPath` | `hit`, `miss` or `off` (whether the run was hot-patched). An in-process run reports `off`; a run served by `impact serve` reports any of them. It is absent when nothing was built. |
 
 The keys always appear in the order shown, with absent optional fields left
 out. Paths are repo-relative with forward slashes. A build error in a file
@@ -263,6 +267,8 @@ outside a git repository.
 |---|---|
 | `IMPACT_DOTNET` | path to the `dotnet` executable (the CLI's counterpart of `dotnetImpact.dotnetPath`). Without it the CLI searches PATH, `DOTNET_ROOT`, `~/.dotnet` and the system install locations. |
 | `IMPACT_CACHE_DIR` | cache root instead of `~/.impact` |
+| `IMPACT_DAEMON=1` | `impact run` starts an `impact serve` daemon when none is running (as `--daemon`) |
+| `IMPACT_NO_DAEMON=1` | `impact run` ignores a running daemon (as `--no-daemon`) |
 
 ## Recipes
 

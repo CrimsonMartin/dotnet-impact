@@ -127,6 +127,28 @@ test("npm package: packs the CLI only and runs from the installed tarball", { ti
     fs.writeFileSync(target, original.replace("return n;", 'throw new System.InvalidOperationException("boom");'));
     const failed = await impact(["run", "src/Core/Support.cs"]);
     assert.equal(failed.code, 1, failed.stdout + failed.stderr);
+
+    // The daemon from the package: it builds helper-deltas/-hotpatch/helper
+    // from the package root, so a missing helper source dir shows up here.
+    try {
+      const none = await impact(["serve", "--status"]);
+      assert.equal(none.code, 1, none.stdout + none.stderr);
+      assert.match(none.stdout, /not running/);
+      fs.writeFileSync(target, original.replace("x + 1;", "x + 4;"));
+      const served = await impact(["run", "src/Core/Support.cs", "--daemon", "--strict", "--format", "json"]);
+      assert.equal(served.code, 0, served.stdout + served.stderr);
+      assert.equal(JSON.parse(served.stdout).status, "passed");
+      assert.doesNotMatch(served.stderr, /daemon unavailable|running in-process|could not start the daemon|daemon exited|did not become ready/, "the run must be the daemon's");
+      const up = await impact(["serve", "--status"]);
+      assert.equal(up.code, 0, up.stdout + up.stderr);
+      assert.match(up.stdout, /impact serve: running, pid \d+/);
+      assert.match(up.stdout, /1 run\(s\)/);
+    } finally {
+      const stopped = await impact(["serve", "--stop"]);
+      assert.equal(stopped.code, 0, stopped.stdout + stopped.stderr);
+    }
+    const gone = await impact(["serve", "--status"]);
+    assert.match(gone.stdout, /not running/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
   }

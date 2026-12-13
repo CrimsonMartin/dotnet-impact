@@ -26,12 +26,31 @@ import * as path from "path";
  * argument (never interpolated into a shell); the run is `--strict --format
  * json`, bounded by `--timeout`, and waits for a concurrent run's lock
  * instead of reporting it as busy.
+ *
+ * Runs go through `impact serve` by default (`--daemon`: started on the
+ * first edit, warm test hosts and hot patching afterwards, docs/serve.md),
+ * because this is the per-edit loop the daemon exists for. `--no-daemon`
+ * opts out. A daemon that cannot start or fails mid-run makes the CLI run
+ * in-process within the same --timeout; the hook only ever reports what a
+ * run returned, so a daemon failure cannot turn into a pass.
  */
 
 /** File types whose edit can change test outcomes. */
 export const HOOK_EXTENSIONS = [".cs", ".csproj", ".props", ".targets", ".sln", ".slnx"];
 
 export const DEFAULT_HOOK_TIMEOUT_S = 240;
+
+/**
+ * Seconds between impact's own --timeout and the hard kill of the child:
+ * after an abort the CLI allows a run 45 s to wind down before it reports
+ * the timeout itself, and the report must win over the kill.
+ */
+export const HOOK_KILL_GRACE_S = 60;
+/**
+ * Seconds Claude Code's own `timeout` (settings.json) adds on top of
+ * impact's --timeout: the kill grace plus process start and the report.
+ */
+export const HOOK_SETTINGS_HEADROOM_S = 90;
 
 /** The documented `impact run --format json` report (schema 1), as far as the hook reads it. */
 export interface HookRunReport {
@@ -140,6 +159,8 @@ export interface HookRunOptions {
   /** Seconds; passed to `impact run --timeout` and `--wait-lock`. */
   timeoutS: number;
   cwd: string;
+  /** Use (and auto-start) the `impact serve` daemon; default true. */
+  daemon?: boolean;
 }
 
 export type RunImpact = (file: string, opts: HookRunOptions) => Promise<HookRunReport>;
@@ -148,8 +169,6 @@ export type RunImpact = (file: string, opts: HookRunOptions) => Promise<HookRunR
 export const spawnImpactRun: RunImpact = (file, opts) =>
   new Promise((resolve) => {
     const cli = path.join(__dirname, "..", "cli.js");
-    // TODO(cli/serve): add "--daemon" once `impact serve` lands, so each
-    // edit reuses warm test hosts instead of paying a cold build + test run.
     const args = [
       cli,
       "run",
@@ -161,6 +180,7 @@ export const spawnImpactRun: RunImpact = (file, opts) =>
       String(opts.timeoutS),
       "--wait-lock",
       String(opts.timeoutS),
+      opts.daemon === false ? "--no-daemon" : "--daemon",
     ];
     const child = spawn(process.execPath, args, { cwd: opts.cwd, stdio: ["ignore", "pipe", "pipe"] });
     let stdout = "";
@@ -168,7 +188,7 @@ export const spawnImpactRun: RunImpact = (file, opts) =>
     child.stdout.on("data", (d) => (stdout += d));
     child.stderr.on("data", (d) => (stderr += d));
     // Backstop if the CLI overruns its own --timeout (it should not).
-    const killer = setTimeout(() => child.kill("SIGTERM"), (opts.timeoutS + 30) * 1000);
+    const killer = setTimeout(() => child.kill("SIGTERM"), (opts.timeoutS + HOOK_KILL_GRACE_S) * 1000);
     child.on("error", (err) => {
       clearTimeout(killer);
       resolve({ status: "not-verified", reason: "internal-error", detail: err.message });
@@ -211,7 +231,7 @@ export interface HookResult {
 /** The whole hook as a pure-ish function: stdin text in, process result out. */
 export async function claudeCodeHook(
   stdinText: string,
-  opts: { timeoutS?: number; runImpact?: RunImpact } = {}
+  opts: { timeoutS?: number; daemon?: boolean; runImpact?: RunImpact } = {}
 ): Promise<HookResult> {
   let payload: unknown;
   try {
@@ -227,6 +247,7 @@ export async function claudeCodeHook(
   const report = await (opts.runImpact ?? spawnImpactRun)(abs, {
     timeoutS: opts.timeoutS ?? DEFAULT_HOOK_TIMEOUT_S,
     cwd: path.dirname(abs),
+    daemon: opts.daemon ?? true,
   });
   const shown = path.relative(cwd, abs) || abs;
   const out = hookOutputFor(report, shown.startsWith("..") ? abs : shown);
@@ -243,15 +264,19 @@ function readStdin(): Promise<string> {
   });
 }
 
-export const HOOK_USAGE = "usage: impact hook claude-code [--timeout <seconds>]   (reads the hook JSON on stdin)";
+export const HOOK_USAGE =
+  "usage: impact hook claude-code [--timeout <seconds>] [--no-daemon]   (reads the hook JSON on stdin)";
 
 /** `impact hook <kind> [...]` from the CLI. */
 export async function runHookCommand(argv: string[]): Promise<number> {
   const [kind, ...rest] = argv;
   let timeoutS = DEFAULT_HOOK_TIMEOUT_S;
+  let daemon = true;
   for (let i = 0; i < rest.length; i++) {
     if (rest[i] === "--timeout" && /^[1-9]\d*$/.test(rest[i + 1] ?? "")) {
       timeoutS = Number(rest[++i]);
+    } else if (rest[i] === "--no-daemon") {
+      daemon = false;
     } else {
       console.error(`unknown or invalid argument: ${rest[i]}`);
       console.error(HOOK_USAGE);
@@ -262,7 +287,7 @@ export async function runHookCommand(argv: string[]): Promise<number> {
     console.error(HOOK_USAGE);
     return 2;
   }
-  const res = await claudeCodeHook(await readStdin(), { timeoutS });
+  const res = await claudeCodeHook(await readStdin(), { timeoutS, daemon });
   if (res.stdout) process.stdout.write(res.stdout);
   if (res.stderr) process.stderr.write(res.stderr);
   return res.code;

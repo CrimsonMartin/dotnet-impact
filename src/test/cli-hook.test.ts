@@ -64,7 +64,7 @@ test("an irrelevant edit returns at once without running anything", async () => 
 });
 
 test("the edited file is passed as the single positional, with the time budget", async () => {
-  const seen: Array<{ file: string; timeoutS: number; cwd: string }> = [];
+  const seen: Array<{ file: string; timeoutS: number; cwd: string; daemon?: boolean }> = [];
   const runImpact: RunImpact = async (file, opts) => {
     seen.push({ file, ...opts });
     return report({ status: "nothing-affected", summary: { passed: 0, failed: 0, skipped: 0, durationMs: 5 } });
@@ -72,7 +72,9 @@ test("the edited file is passed as the single positional, with the time budget",
   const res = await claudeCodeHook(payload("src/Lib/A.cs"), { runImpact, timeoutS: 90 });
   assert.equal(res.code, 0);
   assert.equal(res.stdout, "", "nothing affected: nothing to tell the agent");
-  assert.deepEqual(seen, [{ file: path.resolve("/repo", "src/Lib/A.cs"), timeoutS: 90, cwd: path.resolve("/repo", "src/Lib") }]);
+  assert.deepEqual(seen, [{ file: path.resolve("/repo", "src/Lib/A.cs"), timeoutS: 90, cwd: path.resolve("/repo", "src/Lib"), daemon: true }]);
+  await claudeCodeHook(payload("src/Lib/A.cs"), { runImpact, timeoutS: 90, daemon: false });
+  assert.equal(seen[1].daemon, false, "--no-daemon reaches the run");
 });
 
 test("failures block with a compact summary next to the tool result", async () => {
@@ -138,7 +140,7 @@ test("impact hook claude-code as a process: a run that cannot verify reports it 
   try {
     const file = path.join(dir, "A.cs");
     fs.writeFileSync(file, "class A {}");
-    const res = spawnSync(process.execPath, [CLI, "hook", "claude-code", "--timeout", "30"], {
+    const res = spawnSync(process.execPath, [CLI, "hook", "claude-code", "--timeout", "30", "--no-daemon"], {
       input: payload(file, { cwd: dir }),
       encoding: "utf8",
       timeout: 120_000,

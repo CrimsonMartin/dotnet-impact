@@ -1,6 +1,6 @@
 import * as fs from "fs";
 import * as path from "path";
-import { DEFAULT_HOOK_TIMEOUT_S, HOOK_EXTENSIONS } from "./cliHook";
+import { DEFAULT_HOOK_TIMEOUT_S, HOOK_EXTENSIONS, HOOK_SETTINGS_HEADROOM_S } from "./cliHook";
 import { git } from "./util";
 
 /**
@@ -34,6 +34,8 @@ export interface InitOptions {
   command: string;
   /** Seconds a Claude Code hook run may take (impact's own budget). */
   hookTimeoutS?: number;
+  /** Claude Code hook without the `impact serve` daemon. */
+  noDaemon?: boolean;
 }
 
 export type ChangeAction = "create" | "update" | "unchanged" | "conflict";
@@ -95,13 +97,16 @@ export function agentSnippet(command: string, flavor: "claude" | "generic"): str
   if (flavor === "claude") {
     lines.push(
       "- A PostToolUse hook in `.claude/settings.json` runs the affected tests after every edit of a",
-      `  ${HOOK_EXTENSIONS.join("/")} file and reports failures next to the edit result.`,
+      `  ${HOOK_EXTENSIONS.join("/")} file and reports failures next to the edit result`,
+      "  (through the `impact serve` daemon, which keeps test hosts warm; `impact serve --stop` ends it).",
       "  A failure there means the tests affected by that edit fail now: fix the code (or the test, if",
       "  the behaviour change is intended) before moving on."
     );
   } else {
     lines.push(
-      `- After editing C# or project files, run \`${command} run <edited files> --strict --format json\`.`
+      `- After editing C# or project files, run \`${command} run <edited files> --daemon --strict --format json\`.`,
+      "  `--daemon` starts the `impact serve` daemon on first use (warm test hosts, ~1 GB resident,",
+      "  exits after 15 idle minutes; `impact serve --stop` ends it) so later runs take well under a second."
     );
   }
   lines.push(
@@ -241,8 +246,8 @@ interface ClaudeMatcherGroup {
 
 export const CLAUDE_MATCHER = "Edit|MultiEdit|Write";
 
-export function claudeHookCommand(command: string, timeoutS: number): string {
-  return `${command} hook claude-code --timeout ${timeoutS}`;
+export function claudeHookCommand(command: string, timeoutS: number, noDaemon = false): string {
+  return `${command} hook claude-code --timeout ${timeoutS}${noDaemon ? " --no-daemon" : ""}`;
 }
 
 /**
@@ -250,7 +255,12 @@ export function claudeHookCommand(command: string, timeoutS: number): string {
  * impact entry (any command containing "hook claude-code") is updated in
  * place; everything else is kept as is. Throws on unparseable JSON.
  */
-export function mergeClaudeSettings(existing: string | undefined, command: string, timeoutS: number): string {
+export function mergeClaudeSettings(
+  existing: string | undefined,
+  command: string,
+  timeoutS: number,
+  noDaemon = false
+): string {
   const settings: Record<string, unknown> = existing && existing.trim() ? JSON.parse(existing) : {};
   if (typeof settings !== "object" || settings === null || Array.isArray(settings)) {
     throw new Error("settings.json is not a JSON object");
@@ -261,10 +271,10 @@ export function mergeClaudeSettings(existing: string | undefined, command: strin
   if (!Array.isArray(post)) throw new Error('"hooks.PostToolUse" is not an array');
   const entry: ClaudeHookEntry = {
     type: "command",
-    command: claudeHookCommand(command, timeoutS),
+    command: claudeHookCommand(command, timeoutS, noDaemon),
     // Claude Code's own limit, in seconds: impact's budget plus headroom
-    // for process start and the report.
-    timeout: timeoutS + 60,
+    // for the abort grace, process start and the report.
+    timeout: timeoutS + HOOK_SETTINGS_HEADROOM_S,
   };
   let found = false;
   for (const group of post) {
@@ -418,14 +428,14 @@ export function planInit(ctx: InitContext, opts: InitOptions): PlannedChange[] {
     const file = path.join(repoRoot, ".claude", "settings.json");
     const before = read(file);
     try {
-      plan.push(change(file, before, mergeClaudeSettings(before, cmd, timeoutS)));
+      plan.push(change(file, before, mergeClaudeSettings(before, cmd, timeoutS, opts.noDaemon)));
     } catch (err) {
       plan.push({
         file,
         action: "conflict",
         before,
         note: `${(err as Error).message}; add this under hooks.PostToolUse yourself:\n` +
-          JSON.stringify({ matcher: CLAUDE_MATCHER, hooks: [{ type: "command", command: claudeHookCommand(cmd, timeoutS), timeout: timeoutS + 60 }] }, null, 2),
+          JSON.stringify({ matcher: CLAUDE_MATCHER, hooks: [{ type: "command", command: claudeHookCommand(cmd, timeoutS, opts.noDaemon), timeout: timeoutS + HOOK_SETTINGS_HEADROOM_S }] }, null, 2),
       });
     }
     const md = path.join(repoRoot, "CLAUDE.md");
@@ -520,6 +530,7 @@ export const INIT_USAGE = [
   "  --agents-md                      AGENTS.md section for other coding agents",
   "  --ci github                      .github/workflows/impact.yml (affected tests on PRs)",
   "  --hook-timeout <seconds>         time budget for the Claude Code hook run (default 240)",
+  "  --no-daemon                      Claude Code hook without the impact serve daemon",
   "  --command <cmd>                  how generated files call impact (default: impact if on PATH,",
   "                                   else npx --yes dotnet-impact)",
   "  --dry-run                        show the diffs, write nothing",
@@ -586,6 +597,9 @@ export function parseInitArgs(argv: string[]): ParsedInit {
         break;
       case "--claude-code":
         o.claudeCode = true;
+        break;
+      case "--no-daemon":
+        o.noDaemon = true;
         break;
       case "--agents-md":
         o.agentsMd = true;

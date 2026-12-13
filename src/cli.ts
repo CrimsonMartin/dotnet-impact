@@ -31,8 +31,10 @@
  *     blocks a commit; internal errors keep exit 1 there.
  *   130 / 143 interrupted by SIGINT / SIGTERM (children killed, lock released).
  *
- * The CLI never wires warm sessions or hot patching: every run is the plain
- * build + dotnet test path, which is exactly right on a throwaway runner.
+ * The CLI never wires warm sessions or hot patching itself: every run is the
+ * plain build + dotnet test path, which is exactly right on a throwaway
+ * runner. `impact serve` (docs/serve.md) is the opt-in exception: a per-repo
+ * daemon with warm sessions that `run` hands its executeRun call to.
  */
 import { execFileSync } from "child_process";
 import * as fs from "fs";
@@ -44,7 +46,6 @@ import { cliChangeSet } from "./core/changeset";
 import { parseCliArgs, secondsValue, validateCommandArgs } from "./core/cliArgs";
 import { extraCommand } from "./core/cliExtra";
 import {
-  executeRun,
   exitCodeFor,
   notVerified,
   orderedReport,
@@ -54,16 +55,18 @@ import {
 import { collectDoctor, renderDoctor } from "./core/doctor";
 import { acquireShadowLock } from "./core/lock";
 import { Runner } from "./core/runner";
+import { executeRunServed, runServeCommand } from "./core/serve/serveCli";
 import { cacheDirFor, git, setDotnetPath } from "./core/util";
 
 const USAGE =
   "usage: impact <build-map|affected|run|status|doctor> [file ...] " +
   "[--base <ref>] [--staged] [--refresh] [--parallel <n>] " +
-  "[--if-missing] [--format lines|text|json] [--strict] [--timeout <s>] [--wait-lock <s>]\n" +
+  "[--if-missing] [--format lines|text|json] [--strict] [--timeout <s>] [--wait-lock <s>] [--daemon|--no-daemon]\n" +
   "       impact cache <status|prune|clear> [--dry-run] [--stale-days <n>] [--max-size-gb <n>]\n" +
+  "       impact serve [--idle-minutes <n>] [--detach|--stop|--status]\n" +
   "       impact init [--git-hook pre-commit|pre-push] [--lint-staged] [--pre-commit-config]\n" +
   "                   [--claude-code] [--agents-md] [--ci github] [--dry-run] [--force]\n" +
-  "       impact hook claude-code [--timeout <seconds>]";
+  "       impact hook claude-code [--timeout <seconds>] [--no-daemon]";
 
 /** Default wait for the shadow lock, as before --wait-lock existed. */
 const DEFAULT_WAIT_LOCK_S = 10;
@@ -298,7 +301,9 @@ async function runCommand(
     abort("interrupted");
   };
 
-  const running = executeRun(new Runner(repoRoot), {
+  // impact serve: a running daemon for this repo returns the report
+  // executeRun would (src/core/serve/serveCli.ts); --no-daemon bypasses.
+  const running = executeRunServed(parsed, new Runner(repoRoot), {
     files: parsed.files,
     cwd: process.cwd(),
     base,
@@ -363,6 +368,15 @@ async function main(): Promise<number> {
     if (parsed.flags.get("--format") === "json") await writeOut(`${JSON.stringify(info)}\n`);
     else await writeOut(renderDoctor(info));
     return 0;
+  }
+  // impact serve (src/core/serve, docs/serve.md): the daemon itself.
+  if (parsed.command === "serve") {
+    if (!repoRoot) throw new Error(repoError ?? "not inside a git repository");
+    // The daemon shuts down gracefully on its own signal handlers (removes
+    // serve.json and its socket, disposes children); the CLI's
+    // kill-and-exit default must not pre-empt that.
+    if (!["--detach", "--stop", "--status"].some((f) => parsed.flags.has(f))) onSignal = () => undefined;
+    return runServeCommand(parsed, repoRoot);
   }
   if (!["build-map", "affected", "run", "status"].includes(parsed.command ?? "")) {
     console.error(USAGE);

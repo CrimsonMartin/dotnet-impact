@@ -102,6 +102,8 @@ impact run --timeout <s>          # time budget; aborts and reports not verified
 impact run --wait-lock <s>        # wait longer for a busy shadow (default 10)
 impact status                     # map size and learned bindings
 impact doctor                     # why a run was not verified (--format json)
+impact serve --detach             # per-repo daemon: later runs hot-patch warm testhosts (docs/serve.md)
+impact serve --status | --stop    # daemon pid, resident memory / stop it (idle exit after 15 min)
 ```
 
 With no files and no `--base`/`--staged`, `affected` and `run` use what the

@@ -509,7 +509,13 @@ function reportFrom(
   const failed = result.outcomes.filter((o) => !o.passed && !o.skipped);
   const skipped = result.outcomes.filter((o) => o.skipped);
   const buildSkips = skipped.some((o) => o.message === "build failed");
-  const failures = failuresOf(failed, runner, shadowDir);
+  // Deterministic order: test frameworks report in completion order, which
+  // differs run to run (and between dotnet test and warm sessions), and the
+  // report must be identical for the same result (impact serve, docs/serve.md).
+  const cmp = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0);
+  const failures = failuresOf(failed, runner, shadowDir).sort(
+    (a, b) => cmp(a.class, b.class) || cmp(a.test, b.test) || cmp(a.message, b.message)
+  );
   const r: RunReport = {
     ...emptyReport(),
     summary: {

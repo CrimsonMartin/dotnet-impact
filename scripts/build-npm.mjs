@@ -121,14 +121,16 @@ function copySources(src, dest) {
 for (const h of helpers) copySources(path.join(repo, h), path.join(outDir, h));
 
 // Every helper source dir the packaged code resolves from its own location
-// (path.join(__dirname, "..", "..", "helper-static") and the like) must exist
+// (path.join(__dirname, "..", "..", "helper-static"), or from the package
+// root as the serve daemon does: path.join(pkg, "helper-deltas")) must exist
 // at that location inside the package.
 for (const rel of copied) {
   const src = fs.readFileSync(path.join(outDir, "out", rel), "utf8");
-  for (const m of src.matchAll(/path\.join\(__dirname,((?:\s*"[^"]*",?)+)\)/g)) {
-    const parts = [...m[1].matchAll(/"([^"]*)"/g)].map((x) => x[1]);
+  for (const m of src.matchAll(/path\.join\((__dirname|pkg|\(0, [\w.]+\.packageRoot\)\(\)|packageRoot\(\)),((?:\s*"[^"]*",?)+)\)/g)) {
+    const parts = [...m[2].matchAll(/"([^"]*)"/g)].map((x) => x[1]);
     if (!parts.some((x) => /^helper/.test(x))) continue;
-    const target = path.join(outDir, "out", path.dirname(rel), ...parts);
+    const base = m[1] === "__dirname" ? path.join(outDir, "out", path.dirname(rel)) : outDir;
+    const target = path.join(base, ...parts);
     if (!fs.existsSync(target)) throw new Error(`build-npm: ${rel} resolves ${path.relative(outDir, target)}, which is not packaged`);
   }
 }

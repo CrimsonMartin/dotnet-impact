@@ -22,6 +22,9 @@ Which selection to use:
 
 A pre-commit run is an incremental build plus the affected tests, so seconds
 to tens of seconds; if that is too slow for every commit, use pre-push.
+Hooks never start the `impact serve` daemon; when one is already running for
+the repo (say, started by an agent), it serves the hook's run, with the same
+result and exit code ([serve.md](serve.md)).
 
 ## Plain git hook
 

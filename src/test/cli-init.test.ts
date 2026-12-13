@@ -89,7 +89,7 @@ test("mergeClaudeSettings keeps foreign settings and hooks, updates its own entr
   assert.equal(merged.hooks.PostToolUse[0].hooks[0].command, "prettier --write");
   assert.deepEqual(merged.hooks.PostToolUse[1], {
     matcher: "Edit|MultiEdit|Write",
-    hooks: [{ type: "command", command: "impact hook claude-code --timeout 240", timeout: 300 }],
+    hooks: [{ type: "command", command: "impact hook claude-code --timeout 240", timeout: 330 }],
   });
   // indentation of the user's file is kept
   assert.match(mergeClaudeSettings(existing, "impact", 240), /^ {4}"permissions"/m);
@@ -99,6 +99,8 @@ test("mergeClaudeSettings keeps foreign settings and hooks, updates its own entr
   const retimed = JSON.parse(mergeClaudeSettings(again, "npx --yes dotnet-impact", 60));
   assert.equal(retimed.hooks.PostToolUse.length, 2, "updated in place, not duplicated");
   assert.equal(retimed.hooks.PostToolUse[1].hooks[0].command, "npx --yes dotnet-impact hook claude-code --timeout 60");
+  const noDaemon = JSON.parse(mergeClaudeSettings(again, "impact", 240, true));
+  assert.equal(noDaemon.hooks.PostToolUse[1].hooks[0].command, "impact hook claude-code --timeout 240 --no-daemon");
   assert.throws(() => mergeClaudeSettings("{ // comment\n}", "impact", 240));
 });
 
@@ -193,7 +195,7 @@ test("impact init end to end: dry run writes nothing, second run is a no-op, use
     assert.equal(pkg["lint-staged"]["*.md"], "prettier --write");
     assert.equal(pkg["lint-staged"]["*.{cs,csproj,props,targets,sln,slnx}"], "impact run");
     assert.ok(!(".lintstagedrc.json" in after), "package.json config is used when present");
-    assert.match(after["AGENTS.md"], /impact run <edited files> --strict --format json/);
+    assert.match(after["AGENTS.md"], /impact run <edited files> --daemon --strict --format json/);
     assert.match(after[path.join(".git", "hooks", "pre-push")], /^exec impact run$/m);
     if (process.platform !== "win32") {
       assert.ok(fs.statSync(path.join(root, ".git", "hooks", "pre-push")).mode & 0o100, "hook is executable");
