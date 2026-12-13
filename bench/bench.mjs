@@ -173,7 +173,7 @@ for (let pass = 1; pass <= runs; pass++) {
       if (!fastpathHit) {
         const from = perEdit.some((e, j) => j < i && !e.fastpathHit) ? mark : 0;
         console.error(`pass ${pass} edit ${i + 1}: fast path missed; log:`);
-        for (const m of logs.slice(from)) console.error(`  ${String(m).slice(0, 600)}`);
+        for (const m of logs.slice(from)) console.error(`  ${String(m).slice(0, 2000)}`);
       }
     }
     rec["edit_cycle"] = perEdit.map((e) => e.ms);

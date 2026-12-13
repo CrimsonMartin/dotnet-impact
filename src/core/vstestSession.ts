@@ -352,7 +352,7 @@ export class SessionRunner {
       if (signal?.aborted) return null;
       if (!res.ok && tests.length === 0) {
         // The reason is in what vstest reported for this run or on the helper's stderr.
-        const detail = [...logs, this.stderrTail.join("")].join("\n").trim().slice(-800);
+        const detail = [...logs, this.stderrTail.join("")].join("\n").trim().slice(0, 1500);
         this.log(`session run failed (${res.error ?? "unknown"}); falling back${detail ? `\n${detail}` : ""}`);
         return null;
       }
