@@ -175,7 +175,8 @@ try {
         check("new-worktree: two sessions", nw.length === 2, `${nw.length}`);
         for (const s of nw) {
           const tag = `new worktree ${s.session}`;
-          check(`${tag}: seeded (map, discovery, build outputs)`, /^seeded: map \d+ classes.*discovery \d+ projects.*build outputs/.test(s.seeded ?? ""), s.seeded ?? "");
+          // (Test lists are seeded only for projects the sibling's uncommitted edit does not touch.)
+          check(`${tag}: seeded (map, build outputs)`, /^seeded: map \d+ classes.*build outputs/.test(s.seeded ?? ""), s.seeded ?? "");
           // The fixture's own checkout ends bench.mjs/startup.mjs with an
           // uncommitted edit every test class reads: those seeded rows are
           // widened and ask for one map build (with seeded build outputs).

@@ -107,6 +107,7 @@ test("new worktree: seeded from its sibling, never stale", { timeout: 1_800_000 
     return wt;
   };
   const runCalc = async (runner: Runner, dir: string) => {
+    await runner.prepare(); // what every run does first: mirror the checkout into its shadow
     const affected = runner.computeAffected([CALC(dir)]);
     assert.ok(affected.classes.includes("Demo.Tests.CalcTests"), `CalcTests selected for Calc.cs: ${JSON.stringify(affected)}`);
     const res = await runner.runAffected(affected);

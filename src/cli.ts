@@ -69,6 +69,10 @@ async function main(): Promise<number> {
   recordCacheUse(repoRoot);
   process.on("exit", () => releaseCacheUse(repoRoot));
   const runner = new Runner(repoRoot);
+  // Cache seeding / orphan sweep notices (siblings.ts); other runner logs stay quiet.
+  runner.logSink = (m) => {
+    if (/^(seeded from |seed: |cache: removed )/.test(m)) process.stderr.write(`${m}\n`);
+  };
   const base = parsed.flags.get("--base") as string | undefined;
   const staged = parsed.flags.has("--staged");
 
