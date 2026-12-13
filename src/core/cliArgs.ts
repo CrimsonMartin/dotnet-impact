@@ -6,13 +6,27 @@ export interface ParsedArgs {
   errors: string[];
 }
 
-const VALUE_FLAGS = new Set(["--base", "--parallel", "--format", "--stale-days", "--max-size-gb"]);
-const BOOL_FLAGS = new Set(["--staged", "--refresh", "--if-missing", "--ci", "--dry-run"]);
+const VALUE_FLAGS = new Set(["--base", "--parallel", "--format", "--stale-days", "--max-size-gb", "--idle-minutes"]);
+const BOOL_FLAGS = new Set([
+  "--staged",
+  "--refresh",
+  "--if-missing",
+  "--ci",
+  "--dry-run",
+  // impact serve (src/core/serve)
+  "--daemon",
+  "--no-daemon",
+  "--detach",
+  "--stop",
+  "--status",
+  "--warm-coverage",
+]);
 
 const COMMAND_FLAGS: Record<string, string[]> = {
   "build-map": ["--refresh", "--parallel", "--if-missing"],
-  affected: ["--base", "--staged", "--format"],
-  run: ["--base", "--staged", "--ci"],
+  affected: ["--base", "--staged", "--format", "--no-daemon"],
+  run: ["--base", "--staged", "--ci", "--daemon", "--no-daemon"],
+  serve: ["--idle-minutes", "--detach", "--stop", "--status", "--warm-coverage"],
   status: [],
   // `impact cache <status|prune|clear>`: the subcommand arrives as a positional.
   cache: ["--dry-run", "--stale-days", "--max-size-gb"],
@@ -41,6 +55,13 @@ export function validateCommandArgs(p: ParsedArgs): string[] {
   const parallel = p.flags.get("--parallel");
   if (typeof parallel === "string" && !/^[1-9]\d*$/.test(parallel)) {
     errors.push(`--parallel ${parallel} is not valid (expected: a positive integer)`);
+  }
+  const idle = p.flags.get("--idle-minutes");
+  if (typeof idle === "string" && !/^\d+$/.test(idle)) {
+    errors.push(`--idle-minutes ${idle} is not valid (expected: a whole number of minutes, 0 = never)`);
+  }
+  if (p.flags.has("--daemon") && p.flags.has("--no-daemon")) {
+    errors.push("--daemon and --no-daemon are mutually exclusive");
   }
   return errors;
 }

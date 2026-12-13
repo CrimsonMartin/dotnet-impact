@@ -39,13 +39,15 @@ import { cliChangedFiles } from "./core/changeset";
 import { parseCliArgs, validateCommandArgs } from "./core/cliArgs";
 import { acquireShadowLock } from "./core/lock";
 import { Runner } from "./core/runner";
+import { delegateToDaemon, runServeCommand } from "./core/serve/serveCli";
 import { git } from "./core/util";
 
 const USAGE =
   "usage: impact <build-map|affected|run|status> [file ...] " +
   "[--base <ref>] [--staged] [--refresh] [--parallel <n>] " +
-  "[--if-missing] [--format lines|json] [--ci]\n" +
-  "       impact cache <status|prune|clear> [--dry-run] [--stale-days <n>] [--max-size-gb <n>]";
+  "[--if-missing] [--format lines|json] [--ci] [--daemon|--no-daemon]\n" +
+  "       impact cache <status|prune|clear> [--dry-run] [--stale-days <n>] [--max-size-gb <n>]\n" +
+  "       impact serve [--idle-minutes <n>] [--detach|--stop|--status]";
 
 async function findRepoRoot(cwd: string): Promise<string> {
   const res = await git(cwd, ["rev-parse", "--show-toplevel"]);
@@ -65,6 +67,16 @@ async function main(): Promise<number> {
     return runCacheCommand(parsed, await findRepoRoot(process.cwd()).catch(() => undefined));
   }
   const repoRoot = await findRepoRoot(process.cwd());
+  // ---- impact serve hook (src/core/serve, docs/serve.md) ----
+  // `serve` is the daemon itself; `run` / `affected` go to this repo's
+  // daemon when one is running (identical output and exit code), else fall
+  // through to the in-process path below.
+  if (parsed.command === "serve") return runServeCommand(parsed, repoRoot);
+  if (parsed.command === "run" || parsed.command === "affected") {
+    const served = await delegateToDaemon(parsed, repoRoot, process.argv.slice(2));
+    if (served !== null) return served;
+  }
+  // ---- end impact serve hook ----
   // Owner + last-used for the cache pruner; this process counts as a user until it exits.
   recordCacheUse(repoRoot);
   process.on("exit", () => releaseCacheUse(repoRoot));
