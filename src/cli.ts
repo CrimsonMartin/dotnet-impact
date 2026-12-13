@@ -8,6 +8,8 @@
  *   impact run [file ...] [--base <ref>] [--staged] [--ci]         run affected tests
  *   impact status
  *   impact cache <status|prune|clear> [--dry-run]                  cache usage / cleanup (core/cacheCli.ts)
+ *   impact init [--claude-code] [--git-hook <kind>] ... [--dry-run] hooks/agents setup (core/cliInit.ts)
+ *   impact hook claude-code                                        Claude Code hook, JSON on stdin (core/cliHook.ts)
  *
  * Selection (CLI-only; the extension keeps its own save-driven path):
  *   file args     exactly those files — lint-staged / pre-commit pass staged
@@ -37,6 +39,7 @@ import { runCacheCommand } from "./core/cacheCli";
 import { recordCacheUse, releaseCacheUse } from "./core/cachePrune";
 import { cliChangedFiles } from "./core/changeset";
 import { parseCliArgs, validateCommandArgs } from "./core/cliArgs";
+import { extraCommand } from "./core/cliExtra";
 import { acquireShadowLock } from "./core/lock";
 import { Runner } from "./core/runner";
 import { git } from "./core/util";
@@ -45,7 +48,10 @@ const USAGE =
   "usage: impact <build-map|affected|run|status> [file ...] " +
   "[--base <ref>] [--staged] [--refresh] [--parallel <n>] " +
   "[--if-missing] [--format lines|json] [--ci]\n" +
-  "       impact cache <status|prune|clear> [--dry-run] [--stale-days <n>] [--max-size-gb <n>]";
+  "       impact cache <status|prune|clear> [--dry-run] [--stale-days <n>] [--max-size-gb <n>]\n" +
+  "       impact init [--git-hook pre-commit|pre-push] [--lint-staged] [--pre-commit-config]\n" +
+  "                   [--claude-code] [--agents-md] [--ci github] [--dry-run] [--force]\n" +
+  "       impact hook claude-code [--timeout <seconds>]";
 
 async function findRepoRoot(cwd: string): Promise<string> {
   const res = await git(cwd, ["rev-parse", "--show-toplevel"]);
@@ -54,6 +60,8 @@ async function findRepoRoot(cwd: string): Promise<string> {
 }
 
 async function main(): Promise<number> {
+  const extra = extraCommand(process.argv.slice(2)); // init, hook (core/cliExtra.ts)
+  if (extra) return extra;
   const parsed = parseCliArgs(process.argv.slice(2));
   const argErrors = [...parsed.errors, ...validateCommandArgs(parsed)];
   if (argErrors.length > 0) {
