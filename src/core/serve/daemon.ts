@@ -141,6 +141,7 @@ export class ServeDaemon {
       });
     } catch (e) {
       this.server?.close();
+      for (const s of this.sockets) s.destroy(); // idle status/hello connections too
       this.releaseServeLock();
       this.releaseServeLock = null;
       throw e;
@@ -209,7 +210,11 @@ export class ServeDaemon {
 
   // ---- connections ----
 
+  private readonly sockets = new Set<net.Socket>();
+
   private onConnection(sock: net.Socket): void {
+    this.sockets.add(sock);
+    sock.on("close", () => this.sockets.delete(sock));
     let authed = false;
     let sameBuild = false;
     let job: Job | null = null;
@@ -462,10 +467,13 @@ export class ServeDaemon {
       } catch (e) {
         this.log(`serve: dispose error: ${String(e)}`);
       }
-      const t1 = Date.now();
-      while (descendants().length > 0 && Date.now() - t1 < 3_000) await new Promise((r) => setTimeout(r, 100));
-      const killed = killDescendants();
-      if (killed > 0) this.log(`serve: killed ${killed} leftover child process(es)`);
+      // An embedded daemon (tests) shares its process with other children: leave those alone.
+      if (!this.opts.embedded) {
+        const t1 = Date.now();
+        while (descendants().length > 0 && Date.now() - t1 < 3_000) await new Promise((r) => setTimeout(r, 100));
+        const killed = killDescendants();
+        if (killed > 0) this.log(`serve: killed ${killed} leftover child process(es)`);
+      }
       releaseCacheUse(this.repoRoot);
       this.releaseServeLock?.();
       this.releaseServeLock = null;

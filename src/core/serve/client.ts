@@ -169,7 +169,10 @@ export async function stopDaemon(repoRoot: string, conn: Connection | null, info
     conn.sock.write(encode({ type: "stop" }));
     await conn.next(3_000);
     conn.close();
-    if (await waitForExit(info.pid, 20_000)) return true;
+    if (await waitForExit(info.pid, 20_000)) {
+      cleanupStale(repoRoot, info); // an older daemon may not remove its own files
+      return true;
+    }
   }
   if (pidAlive(info.pid) && looksLikeDaemon(info.pid)) {
     try {
