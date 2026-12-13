@@ -2,6 +2,7 @@
 
 ## 0.6.0
 
+- `impact --version` (also `-v`, `version`) prints the package version, and `impact --help` prints usage and exits 0.
 - `impact run` builds the impact map itself when the checkout has none (a
   fresh clone or a new git worktree), seeding it from another checkout of
   the same repository when possible, and then returns a real `passed`,

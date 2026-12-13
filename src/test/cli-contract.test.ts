@@ -866,3 +866,18 @@ test("real run: JSON passed, failed (file:line), build-failed (buildErrors); hum
     cleanup(root);
   }
 });
+
+test("--version prints the package version and --help prints usage, both exit 0", async () => {
+  const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, "..", "..", "package.json"), "utf8")) as { version: string };
+  for (const flag of ["--version", "-v", "version"]) {
+    const r = await cli(os.tmpdir(), [flag]);
+    assert.equal(r.code, 0, flag);
+    assert.equal(r.stdout.trim(), pkg.version, flag);
+  }
+  for (const flag of ["--help", "-h", "help"]) {
+    const r = await cli(os.tmpdir(), [flag]);
+    assert.equal(r.code, 0, flag);
+    assert.match(r.stdout, /^usage: impact /, flag);
+    assert.equal(r.stderr, "", flag);
+  }
+});
