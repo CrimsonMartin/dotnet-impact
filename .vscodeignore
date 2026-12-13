@@ -20,3 +20,12 @@ helper-deltas/obj/**
 helper-enc/bin/**
 helper-enc/obj/**
 scripts/**
+# Not needed by the installed extension: benchmarks, docs (vsce rewrites the
+# README's relative image links to GitHub URLs), the npm package staging dir,
+# editor launch configs, the source icon.
+bench/**
+docs/**
+dist/**
+.vscode/**
+media/icon.svg
+*.tgz
