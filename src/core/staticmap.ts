@@ -2,6 +2,7 @@ import { ChildProcess, spawn } from "child_process";
 import * as fs from "fs";
 import * as path from "path";
 import { ProjectGraph, ProjectInfo, testProjects } from "./projects";
+import { ensureSharedHelper } from "./sharedHelpers";
 import { cacheDirFor, exec, resolveDotnet, toRepoRelative } from "./util";
 
 export interface StaticMapResult {
@@ -104,9 +105,6 @@ export class StaticMapper {
   ) {}
 
   private async ensureHelper(): Promise<{ dll: string; stamp: string } | null> {
-    const bin = path.join(cacheDirFor(this.repoRoot), "staticmap-bin");
-    const dll = path.join(bin, "ImpactStaticMap.dll");
-    const stamp = path.join(bin, ".source-stamp");
     // Every source file of the helper: a stale binary must never answer for
     // code that changed (Program.cs first keeps the pre-TestLister ordering).
     const sources = fs
@@ -117,24 +115,19 @@ export class StaticMapper {
       .map((f) => fs.readFileSync(path.join(this.helperSrcDir, f), "utf8"))
       .join("");
     const want = hash(src);
-    try {
-      if (fs.existsSync(dll) && fs.readFileSync(stamp, "utf8") === want) return { dll, stamp: want };
-    } catch {
-      /* rebuild */
-    }
-    this.log("building static map helper (one-time)…");
-    const res = await exec(
-      "dotnet",
-      ["build", path.join(this.helperSrcDir, "ImpactStaticMap.csproj"), "-c", "Release", "-o", bin, "--nologo", "-v", "quiet"],
-      this.helperSrcDir,
-      5 * 60 * 1000
-    );
-    if (res.code !== 0 || !fs.existsSync(dll)) {
-      this.log(`static map helper build failed: ${(res.stderr || res.stdout).slice(0, 400)}`);
-      return null;
-    }
-    fs.writeFileSync(stamp, want);
-    return { dll, stamp: want };
+    // One content-addressed build shared by every repo cache (sharedHelpers.ts).
+    const built = await ensureSharedHelper({
+      name: "ImpactStaticMap",
+      csproj: path.join(this.helperSrcDir, "ImpactStaticMap.csproj"),
+      source: src,
+      log: this.log,
+    });
+    return built ? { dll: built.dll, stamp: want } : null;
+  }
+
+  /** Path of the (shared) helper dll, building it when needed (null: unavailable). */
+  async helperDll(): Promise<string | null> {
+    return (await this.ensureHelper())?.dll ?? null;
   }
 
   /** Identity of the helper build that would answer right now (null: unavailable). */

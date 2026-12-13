@@ -6,7 +6,7 @@ import { test, after } from "node:test";
 import { setTimeout as sleep } from "node:timers/promises";
 import { buildProjectGraph } from "../core/projects";
 import { StaticMapper } from "../core/staticmap";
-import { cacheDirFor, setDotnetPath } from "../core/util";
+import { setDotnetPath } from "../core/util";
 import { dotnetOrNull, scaffoldDiRepo } from "./di-fixture";
 
 /**
@@ -64,10 +64,9 @@ after(() => {
   }
 });
 
-const helperDll = (root: string): string => path.join(cacheDirFor(root), "staticmap-bin", "ImpactStaticMap.dll");
 
 /** Direct one-shot run of the helper (the pre-H12 code path). */
-function oneShot(root: string): Record<string, unknown> {
+function oneShot(root: string, helperDll: string): Record<string, unknown> {
   const dotnet = dotnetOrNull()!;
   const assemblies = [
     { csproj: "src/Lib/Lib.csproj", dll: libDll(root), isTest: false },
@@ -76,7 +75,7 @@ function oneShot(root: string): Record<string, unknown> {
   ];
   const inp = path.join(root, "resident-test-assemblies.json");
   fs.writeFileSync(inp, JSON.stringify(assemblies));
-  const out = execFileSync(dotnet, [helperDll(root), "--repo-root", root, "--assemblies", inp], {
+  const out = execFileSync(dotnet, [helperDll, "--repo-root", root, "--assemblies", inp], {
     cwd: root,
     stdio: "pipe",
     timeout: 120_000,
@@ -95,7 +94,7 @@ test("resident: first compute is the plain one-shot, then the background warm pa
   // The DI fixture has exactly two test classes.
   const classes = Object.keys(firstMap.classes).sort();
   assert.deepEqual(classes, ["Demo.Tests.ATests", "Demo.Tests.BTests"]);
-  const direct = oneShot(f.root);
+  const direct = oneShot(f.root, (await f.mapper.helperDll())!);
   assert.deepEqual(firstMap.classes, direct.classes);
   assert.deepEqual(firstMap.types, direct.types);
   // The first compute is the one-shot path; by now the background warm has
