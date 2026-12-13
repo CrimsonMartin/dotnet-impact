@@ -102,8 +102,9 @@ export async function git(repo: string, args: string[]): Promise<ExecResult> {
 }
 
 /**
- * Root holding every repo's cache directory: ~/.impact, or IMPACT_CACHE_DIR
- * when set (test isolation, relocating the cache to another disk).
+ * Root of the per-repo caches: ~/.impact, or IMPACT_CACHE_DIR when set. The
+ * override is read on every call so the test suite and the benches can point
+ * a whole run at a throwaway directory (see scripts/run-tests.mjs).
  */
 export function cacheRoot(): string {
   const override = process.env.IMPACT_CACHE_DIR;

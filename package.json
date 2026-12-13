@@ -184,7 +184,9 @@
   "scripts": {
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",
-    "test": "npm run compile && node --test \"out/test/*.test.js\"",
+    "test": "npm run compile && node scripts/run-tests.mjs",
+    "bench:smoke": "npm run compile && node bench/smoke.mjs",
+    "clean:test-caches": "node scripts/clean-test-caches.mjs",
     "vscode:prepublish": "npm run compile"
   },
   "dependencies": {
