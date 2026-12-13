@@ -732,10 +732,99 @@ export class Runner {
     fs.writeFileSync(p, JSON.stringify([...this.lastFailures]));
   }
 
+  /** Byte-identity of a dependency copy, remembered by both files' size and mtime. */
+  private readonly sameFileMemo = new Map<string, string>();
+
+  private sameFile(a: string, b: string): boolean {
+    let sa: fs.Stats;
+    let sb: fs.Stats;
+    try {
+      sa = fs.statSync(a);
+      sb = fs.statSync(b);
+    } catch {
+      return false;
+    }
+    if (sa.size !== sb.size) return false;
+    const token = `${sa.size}:${sa.mtimeMs}:${sb.mtimeMs}`;
+    const key = `${a}\n${b}`;
+    if (this.sameFileMemo.get(key) === token) return true;
+    let same = false;
+    try {
+      same = fs.readFileSync(a).equals(fs.readFileSync(b));
+    } catch {
+      same = false;
+    }
+    if (same) this.sameFileMemo.set(key, token);
+    else this.sameFileMemo.delete(key);
+    return same;
+  }
+
+  /**
+   * Every test project loads its references from ITS OWN output dir. Check
+   * (and with `repair`, restore) that each such copy of a referenced
+   * project's dll is that project's current build output.
+   *
+   * A minimal build compiles a changed library once and its dependents not
+   * at all, so nothing but this copy brings the new library to a test project
+   * whose own sources did not change — including test projects that were not
+   * part of the run that rebuilt it.
+   *
+   * Returns the test dlls whose output dir held (`stale`) a copy that is not
+   * current; with `repair` those were overwritten, except the ones listed in
+   * `failed` (copy error: the dir still holds an old dependency).
+   */
+  private dependencyCopies(
+    testRels: Iterable<string>,
+    repair: boolean
+  ): { stale: string[]; failed: string[] } {
+    const stale = new Set<string>();
+    const failed = new Set<string>();
+    const graph = this.projectGraph();
+    for (const rel of testRels) {
+      const info = this.projectInfoFor(rel);
+      if (!info) continue;
+      const deps = referenceClosure(graph, [info]).filter((p) => p !== info);
+      if (deps.length === 0) continue;
+      for (const testDll of this.findTestDlls(rel)) {
+        const outDir = path.dirname(testDll);
+        const tfm = path.basename(outDir).toLowerCase();
+        for (const dep of deps) {
+          // One output per target framework; which of them this test project
+          // consumes is msbuild's choice, so a copy equal to ANY of them is current.
+          const outputs = findBuiltDlls(this.shadow!.dir, dep, this.repoRoot);
+          if (outputs.length === 0) continue;
+          const dst = path.join(outDir, path.basename(outputs[0]));
+          if (!fs.existsSync(dst)) continue; // not copied to this output dir at all
+          if (outputs.some((o) => path.resolve(o) === path.resolve(dst) || this.sameFile(o, dst))) continue;
+          stale.add(testDll);
+          if (!repair) continue;
+          const src =
+            outputs.find((o) => path.basename(path.dirname(o)).toLowerCase() === tfm) ??
+            findBuiltDll(this.shadow!.dir, dep, this.repoRoot) ??
+            outputs[0];
+          for (const ext of [".pdb", ".dll"]) {
+            const from = src.replace(/\.dll$/i, ext);
+            const to = dst.replace(/\.dll$/i, ext);
+            if (!fs.existsSync(from) || !fs.existsSync(to)) continue;
+            try {
+              fs.copyFileSync(from, to);
+            } catch (e) {
+              // src replaced mid-copy, or dst still held by a testhost (Windows).
+              failed.add(testDll);
+              this.logSink(`dep copy failed for ${path.basename(to)}: ${(e as Error).message}`);
+            }
+          }
+        }
+      }
+    }
+    return { stale: [...stale], failed: [...failed] };
+  }
+
   /**
    * Minimal rebuild for the projects feeding `testRels`: build only projects
    * whose own sources changed (dependency-ordered, BuildProjectReferences=false),
-   * then copy their fresh outputs into each involved test project's output dir.
+   * then bring the copies of their outputs in the test projects' output dirs
+   * up to date (see dependencyCopies).
    * Returns false when anything went sideways — caller falls back to full builds.
    */
   private async minimalBuild(testRels: Set<string>, signal?: AbortSignal): Promise<boolean> {
@@ -776,7 +865,9 @@ export class Runner {
       newStamps[rel] = stamp;
       if (stamps[rel] !== stamp) changed.push(info);
     }
-    if (changed.length === 0) return true;
+    // Nothing to compile does not mean nothing to do: a library this run's
+    // test projects share may have been rebuilt for some OTHER test project.
+    if (changed.length === 0) return this.refreshDependencyCopies(testRels, false);
 
     // Dependency order (referenced before referencing).
     const order: ProjectInfo[] = [];
@@ -897,37 +988,42 @@ export class Runner {
     }
     fs.writeFileSync(binlogsPath, JSON.stringify(binlogs));
 
-    // Fan changed dependency outputs into each test project's output dirs
-    // (one per TFM for multi-targeted test projects).
-    for (const rel of testRels) {
-      const testDlls = this.findTestDlls(rel);
-      if (testDlls.length === 0) return false;
-      for (const testDll of testDlls) {
-        const outDir = path.dirname(testDll);
-        for (const info of order) {
-          if (testRels.has(toRepoRelative(this.repoRoot, info.csproj))) continue; // built its own output
-          const depDll = findBuiltDll(this.shadow!.dir, info, this.repoRoot);
-          if (!depDll) continue;
-          for (const ext of [".dll", ".pdb"]) {
-            const src = depDll.replace(/\.dll$/i, ext);
-            const dst = path.join(outDir, path.basename(src));
-            if (fs.existsSync(src) && fs.existsSync(dst)) {
-              try {
-                fs.copyFileSync(src, dst);
-              } catch (e) {
-                // src replaced mid-copy, or dst still held by a testhost
-                // (Windows): the run proceeds on dst's existing copy.
-                this.logSink(`dep copy skipped for ${path.basename(dst)}: ${(e as Error).message}`);
-              }
-            }
-          }
-        }
-      }
-    }
+    for (const rel of testRels) if (this.findTestDlls(rel).length === 0) return false;
+    if (!(await this.refreshDependencyCopies(testRels, true))) return false;
 
     fs.mkdirSync(path.dirname(stampsPath), { recursive: true });
     fs.writeFileSync(stampsPath, JSON.stringify(stamps));
     return true;
+  }
+
+  /**
+   * The copy step of a minimal build. The run's own test projects must end up
+   * with current copies (false otherwise: the caller falls back to full
+   * builds, which copy for themselves or fail visibly). After a real rebuild
+   * (`everyTestProject`) the other test projects sharing the rebuilt library
+   * get it too, and their testhosts — still holding the old one in memory —
+   * are released, so no later run or delta can reach them in that state.
+   */
+  private async refreshDependencyCopies(testRels: Set<string>, everyTestProject: boolean): Promise<boolean> {
+    const names = (dlls: string[]) => dlls.map((d) => path.basename(d, ".dll")).join(", ");
+    const mine = this.dependencyCopies(testRels, true);
+    if (!everyTestProject && mine.stale.length > 0) {
+      this.logSink(`${names(mine.stale)}: a referenced project was rebuilt since the last run here — copies refreshed`);
+    }
+    if (everyTestProject) {
+      const others = testProjects(this.projectGraph())
+        .map((p) => toRepoRelative(this.repoRoot, p.csproj))
+        .filter((rel) => !testRels.has(rel));
+      const theirs = this.dependencyCopies(others, true);
+      if (theirs.stale.length > 0) {
+        this.logSink(`rebuilt references also copied to ${names(theirs.stale)} (not in this run); their testhosts restart`);
+      }
+      for (const dll of theirs.stale) {
+        if (this.sessions?.available) await this.sessions.release(dll);
+        await this.mtpSessions?.release(dll);
+      }
+    }
+    return mine.failed.length === 0;
   }
 
   /**
@@ -997,11 +1093,23 @@ export class Runner {
       // current, start hosts on it and let this save go out as a delta
       // instead of paying for an msbuild that would reproduce the cache.
       const cold = await this.coldStart(allRels, affected.changedFiles, signal);
+      // A test project whose output dir holds an older copy of a library
+      // than the library's own build (rebuilt for another test project, or
+      // behind the tool's back) would run that copy: its host loaded it, and
+      // no delta changes that. The build path refreshes the copy, which
+      // restarts the host.
+      const staleCopies = cold.blocked ? [] : this.dependencyCopies(allRels, false).stale;
       if (cold.blocked) fastSkip = "cold-testhost";
-      else
+      else if (staleCopies.length > 0) {
+        this.logSink(
+          `hotpatch: ${staleCopies.map((d) => path.basename(d, ".dll")).join(", ")} ` +
+            `holds an older copy of a referenced project — using build path`
+        );
+      } else {
         fastPatched = await this.hotpatch
           .tryFastPath(affected.changedFiles, this.projectGraph(), binlogs)
           .catch(() => false);
+      }
       // Hosts started on the strength of that proof must not outlive a save
       // that then needs a build after all (rude edit, compile error): were
       // the build to fail, they would still be running the old code when the
