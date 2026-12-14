@@ -138,30 +138,34 @@ export async function runCaptureScenario(
   assert.equal(map.code, 0, `build-map --capture failed:\n${map.stdout}\n${map.stderr.slice(-4000)}`);
   step("build-map --capture: exit 0");
   lastStderr = `${map.stdout}\n${map.stderr}`;
-  // Every fixture test passes at "-v1". Failing tests in the observation
-  // run are compared with the same whole-project run without capture: a
-  // difference means capture changed results.
-  const failingObserved = Number(map.stdout.match(/observed \d+ test\(s\), (\d+) failing/)?.[1] ?? 0);
-  if (failingObserved > 0) {
-    const plainEnv = { ...env, IMPACT_FILE_CAPTURE: "0" };
-    const plain = oneJson(await cli(root, ["run", "--format", "json", "--no-daemon", "tests/Cap/Data/unread.txt"], plainEnv));
-    const messages = plain.failures.map((f) => `${f.class}.${f.test}: ${f.message.split("\n")[0]}`).slice(0, 10).join("\n");
-    if (plain.summary.failed === failingObserved) {
-      // The same tests fail through Impact without capture: a problem of
-      // this platform that capture neither causes nor hides. Reported as
-      // its own outcome; nothing about capture can be asserted on top.
-      step(`${failingObserved} fixture test(s) fail through impact here with and without capture`);
-      if (daemon) await cli(root, ["serve", "--stop"], runEnv);
-      return {
-        outcome: "baseline-fails",
-        detail: `${failingObserved} test(s) fail with and without capture: ${plain.failures[0]?.message.split("\n")[0].slice(0, 200) ?? plain.status}`,
-        steps,
-      };
-    }
-    throw new Error(
-      `the observation run had ${failingObserved} failing test(s) with capture on; the same run without capture: ` +
-        `${plain.summary.failed} failing (status ${plain.status})\n${messages}\n${(plain.detail ?? "").slice(0, 1500)}\n${map.stdout}`
+  // Results must not depend on capture. The same whole-project run (an
+  // unchanged data file nobody reads) with capture off and on must agree;
+  // every fixture test passes at "-v1", so a failing run without capture
+  // means this platform cannot run the fixture through Impact at all.
+  const wholeRun = async (capture: boolean) =>
+    oneJson(
+      await cli(root, ["run", "--format", "json", "--no-daemon", "tests/Cap/Data/unread.txt"], {
+        ...env,
+        IMPACT_FILE_CAPTURE: capture ? "1" : "0",
+      })
     );
+  const plain = await wholeRun(false);
+  const captured = await wholeRun(true);
+  const failedSet = (r: RunReport) =>
+    r.failures
+      .map((f) => `${f.class}.${f.test}`)
+      .sort()
+      .join(", ");
+  assert.equal(
+    `${captured.status} ${captured.summary.failed} [${failedSet(captured)}]`,
+    `${plain.status} ${plain.summary.failed} [${failedSet(plain)}]`,
+    `capture changed the results of a whole-project run\nwithout: ${JSON.stringify(plain)}\nwith: ${JSON.stringify(captured)}`
+  );
+  step(`whole-project run: same result with and without capture (${plain.status})`);
+  if (plain.status !== "passed") {
+    if (daemon) await cli(root, ["serve", "--stop"], runEnv);
+    const first = plain.failures[0]?.message.split("\n")[0] ?? (plain.detail ?? "").split("\n")[0];
+    return { outcome: "baseline-fails", detail: `${plain.summary.failed || "some"} test(s) fail with and without capture: ${first.slice(0, 200)}`, steps };
   }
 
   // Read the store as the CLI left it (the test process shares IMPACT_CACHE_DIR).
