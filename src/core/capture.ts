@@ -443,7 +443,7 @@ export class CaptureMapper {
 
   /** Repository files (repo-relative) behind an opened path; [] when unmapped. */
   file(opened: string, base: string | undefined): string[] {
-    const out = base !== undefined ? under(base, opened) : undefined;
+    const out = this.outputRelative(opened, base);
     if (out !== undefined) {
       if (out === "") return [];
       this.index();
@@ -456,7 +456,7 @@ export class CaptureMapper {
 
   /** Repository directories behind a listed directory; [] when unmapped. */
   dir(opened: string, base: string | undefined): string[] {
-    const out = base !== undefined ? under(base, opened) : undefined;
+    const out = this.outputRelative(opened, base);
     if (out !== undefined) {
       if (out === "") return []; // the whole output: nothing to narrow by
       this.index();
@@ -465,8 +465,43 @@ export class CaptureMapper {
     return this.sourcePath(opened);
   }
 
+  private readonly reals = new Map<string, string[]>();
+  /** A path in every spelling the process may have used: as given, real (/private/var on macOS, the long form of an 8.3 name on Windows). */
+  private spellings(p: string): string[] {
+    let s = this.reals.get(p);
+    if (!s) {
+      s = withReal(p);
+      if (s.length === 1) {
+        // A file deleted since: resolve its directory instead.
+        const real = withReal(path.dirname(p)).pop()!;
+        const joined = path.join(real, path.basename(p));
+        if (joined !== p) s = [p, joined];
+      }
+      this.reals.set(p, s);
+    }
+    return s;
+  }
+
+  /** `opened` relative to the process's output directory `base`, comparing every spelling of both. */
+  private outputRelative(opened: string, base: string | undefined): string | undefined {
+    if (base === undefined) return undefined;
+    const direct = underAny(base, opened);
+    if (direct !== undefined) return direct;
+    for (const b of withReal(base)) {
+      for (const o of this.spellings(opened)) {
+        const rel = under(b, o);
+        if (rel !== undefined) return rel;
+      }
+    }
+    return undefined;
+  }
+
   private sourcePath(opened: string): string[] {
-    const rel = underAny(this.shadowDir, opened) ?? underAny(this.repoRoot, opened);
+    let rel: string | undefined;
+    for (const o of this.spellings(opened)) {
+      rel = underAny(this.shadowDir, o) ?? underAny(this.repoRoot, o);
+      if (rel !== undefined) break;
+    }
     if (rel === undefined || rel === "") return [];
     if (rel.split("/").some((s) => isIgnoredDir(s))) return [];
     return [rel];

@@ -147,6 +147,7 @@ public static class Capture
         if (System.Runtime.Loader.AssemblyLoadContext.GetLoadContext(a) == System.Runtime.Loader.AssemblyLoadContext.GetLoadContext(typeof(Capture).Assembly)) return true;
         if (a.IsDynamic) return true;
         var n = a.GetName().Name ?? "";
+        if (Patches.FrameworkOf(n) != null) return false; // MSTest 3.x lives under Microsoft.VisualStudio.TestPlatform.*
         return n.StartsWith("System.", StringComparison.Ordinal) || n == "System" || n == "mscorlib" || n == "netstandard"
             || n.StartsWith("Microsoft.Win32.", StringComparison.Ordinal) || n == "Microsoft.CSharp" || n == "Microsoft.VisualBasic"
             || n.StartsWith("Microsoft.TestPlatform.", StringComparison.Ordinal) || n.StartsWith("Microsoft.VisualStudio.TestPlatform.", StringComparison.Ordinal)
@@ -377,6 +378,18 @@ public static class Capture
         s.Write(bytes, 0, bytes.Length);
         stream = s;
         written = bytes.Length;
+        partPath = Path.Combine(dir, name);
+        // Windows: an open handle keeps the cache directory from being
+        // removed while the host lives on; reopen per record instead.
+        if (OperatingSystem.IsWindows()) CloseStream();
+    }
+
+    static string partPath;
+
+    static void CloseStream()
+    {
+        try { stream?.Dispose(); } catch { }
+        stream = null;
     }
 
     static void Line(string line)
@@ -384,17 +397,18 @@ public static class Capture
         var bytes = Encoding.UTF8.GetBytes(line + "\n");
         lock (gate)
         {
-            if (stream == null) return;
+            if (partPath == null) return;
             var was = busy;
             busy = true;
             try
             {
-                stream.Write(bytes, 0, bytes.Length);
+                var s = stream ?? new FileStream(partPath, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete, 1);
+                s.Write(bytes, 0, bytes.Length);
+                if (stream == null) s.Dispose();
                 written += bytes.Length;
                 if (written > MaxPartBytes)
                 {
-                    stream.Dispose();
-                    stream = null;
+                    CloseStream();
                     part++;
                     OpenPart();
                 }

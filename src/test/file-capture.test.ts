@@ -1,4 +1,5 @@
 import * as assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -292,9 +293,11 @@ test("readCapture: headers, patch status, failures, partial lines, parts of one 
         '{"k":"o","t":'
     );
     write(path.join(dir, "cap-11-100-1.jsonl"), line({ k: "h", v: 1, pid: 11, t: now - 5000, base: "/out/" }) + line({ k: "o", t: now + 1, p: "/out/b.txt" }));
-    write(path.join(dir, "cap-12-200.jsonl"), line({ k: "h", v: 1, pid: 12, t: now }) + line({ k: "fail", why: "forced" }));
+    // A pid that is surely gone: a child that already exited.
+    const dead = spawnSync(process.execPath, ["-e", ""]).pid!;
+    write(path.join(dir, `cap-${dead}-200.jsonl`), line({ k: "h", v: 1, pid: dead, t: now }) + line({ k: "fail", why: "forced" }));
     write(path.join(dir, "notes.txt"), "ignored");
-    const procs = readCapture(dir, now - 1000).sort((a, b) => a.pid - b.pid);
+    const procs = readCapture(dir, now - 1000).sort((a, b) => (a.pid === 11 ? -1 : b.pid === 11 ? 1 : 0));
     assert.equal(procs.length, 2);
     assert.equal(procs[0].ok, true);
     assert.equal(procs[0].dirs, true);
@@ -308,7 +311,7 @@ test("readCapture: headers, patch status, failures, partial lines, parts of one 
     const again = readCapture(dir, now - 1000).find((p) => p.pid === 11)!;
     assert.ok(again.records.some((r) => r.p === "/out/c.txt"));
     // Old files of gone processes are swept.
-    fs.utimesSync(path.join(dir, "cap-12-200.jsonl"), new Date(0), new Date(0));
+    fs.utimesSync(path.join(dir, `cap-${dead}-200.jsonl`), new Date(0), new Date(0));
     assert.equal(sweepCapture(dir, 60_000), 1);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
