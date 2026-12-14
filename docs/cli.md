@@ -389,7 +389,6 @@ outside a git repository.
 | `IMPACT_SEED=0`, `IMPACT_SEED_BUILD=0` | no seeding of a new cache from a sibling checkout, or no seeding of its build outputs ([worktrees.md](worktrees.md)) |
 | `IMPACT_FILE_CAPTURE=0` / `=1` | file capture off / on, over `dotnetImpact.fileCapture` ([file-capture.md](file-capture.md)) |
 | `IMPACT_CAPTURE_FORCE_FAIL=1` | file capture reports every test process unsupported (a test seam: everything falls back to whole projects) |
-| `IMPACT_CAPTURE_ANY_ARCH=1` | file capture also on non-x64 test processes (unsupported: on osx-arm64 it changed test results; diagnostics only) |
 | `IMPACT_CAPTURE_HARMONY=2` / `=3` | which Harmony the capture hook loads (default: 3 on .NET 11 and later, else 2) |
 
 ## Recipes

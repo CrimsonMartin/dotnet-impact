@@ -138,22 +138,17 @@ export async function runCaptureScenario(
   assert.equal(map.code, 0, `build-map --capture failed:\n${map.stdout}\n${map.stderr.slice(-4000)}`);
   step("build-map --capture: exit 0");
   lastStderr = `${map.stdout}\n${map.stderr}`;
-  // Every fixture test passes at "-v1": failing tests in the observation run
-  // mean capture changed results (or the fixture is broken here). Compare
-  // with a plain `dotnet test` of the same build and fail either way.
+  // Every fixture test passes at "-v1". Failing tests in the observation
+  // run are compared with the same whole-project run without capture: a
+  // difference means capture changed results.
   const failingObserved = Number(map.stdout.match(/observed \d+ test\(s\), (\d+) failing/)?.[1] ?? 0);
   if (failingObserved > 0) {
-    const plain = await new Promise<string>((resolve) => {
-      const child = spawn("dotnet", ["test", path.join("tests", "Cap", "Cap.csproj"), "--logger", "console;verbosity=normal"], { cwd: root, env: { ...process.env } });
-      let out = "";
-      child.stdout.on("data", (d) => (out += d));
-      child.stderr.on("data", (d) => (out += d));
-      child.on("close", () => resolve(out));
-    });
+    const plainEnv = { ...env, IMPACT_FILE_CAPTURE: "0" };
+    const plain = oneJson(await cli(root, ["run", "--format", "json", "--no-daemon", "tests/Cap/Data/unread.txt"], plainEnv));
+    const messages = plain.failures.map((f) => `${f.class}.${f.test}: ${f.message.split("\n")[0]}`).slice(0, 10).join("\n");
     throw new Error(
-      `the observation run had ${failingObserved} failing test(s) with capture on\n${map.stdout}\n` +
-        `--- the same tests without capture (dotnet test) ---\n${plain.split("\n").filter((l) => /Passed|Failed|failed|Total|Error|Assert|Expected|Actual/.test(l)).slice(0, 40).join("\n")}\n` +
-        `--- capture files ---\n${captureDump(cacheDirFor(root))}`
+      `the observation run had ${failingObserved} failing test(s) with capture on; the same run without capture: ` +
+        `${plain.summary.failed} failing (status ${plain.status})\n${messages}\n${(plain.detail ?? "").slice(0, 1500)}\n${map.stdout}`
     );
   }
 

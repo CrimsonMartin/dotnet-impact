@@ -176,12 +176,7 @@ hook, which needs capture on; the warm coverage fleet never carries it. The
 helper builds once from source (NuGet restore of `Lib.Harmony`) and is shared
 by every repository.
 
-Only x64 test processes are supported. On macOS arm64 (the CI matrix,
-.NET 8 to 11) tests that pass without the patches failed with them in place,
-so any other architecture reports `capture unsupported: file capture is only
-supported on x64 processes ...` and runs whole projects
-(`IMPACT_CAPTURE_ANY_ARCH=1` lifts the check, for diagnostics only). After
-patching, each process reads back a file and lists a folder it just wrote,
+After patching, each process reads back a file and lists a folder it just wrote,
 through the full recording path: a wrong read makes the process
 unsupported, a wrong listing removes the listing patch.
 
