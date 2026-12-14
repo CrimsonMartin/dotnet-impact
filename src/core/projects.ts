@@ -23,6 +23,18 @@ export interface ProjectInfo {
    * future constructors default to the VSTest pipeline.
    */
   usesMtpRunner?: boolean;
+  /**
+   * Files outside the project directory that MSBuild reads when it builds
+   * this project (absolute, in the scanned tree): build settings files
+   * (Directory.Build.props, global.json, ...) in the directories above it,
+   * MSBuild files outside every project, and files its csproj imports by a
+   * resolvable path. Part of the project's freshness stamp and fingerprints
+   * (projectStamp, projectFingerprints), so an edit to one rebuilds the
+   * project. See projectsUsingBuildFile for the rule.
+   */
+  buildInputs?: string[];
+  /** Files the csproj imports (`<Import Project="..."/>`) by a resolvable path, absolute; existing or not. */
+  imports?: string[];
 }
 
 export interface ProjectGraph {
@@ -30,6 +42,13 @@ export interface ProjectGraph {
   projects: Map<string, ProjectInfo>; // key: absolute csproj path (normalized)
   /** reverse edges: csproj -> projects that reference it */
   referencedBy: Map<string, Set<string>>;
+  /**
+   * Shared MSBuild inputs found by the scan (absolute): build settings files
+   * anywhere, and .props/.targets files outside every project directory.
+   */
+  buildFiles?: string[];
+  /** Resolved imports of shared MSBuild files: imported file (normalized) -> the file and its importers (absolute). */
+  importedBy?: Map<string, { file: string; importers: string[] }>;
 }
 
 const SKIP_DIRS = new Set(["bin", "obj", "node_modules", ".git", ".vs", ".impact", "packages"]);
@@ -47,7 +66,7 @@ function isNestedRepo(dir: string): boolean {
   return fs.existsSync(path.join(dir, ".git"));
 }
 
-function findCsprojFiles(root: string): string[] {
+function findCsprojFiles(root: string, buildFiles: string[] = []): string[] {
   const out: string[] = [];
   const walk = (dir: string) => {
     let entries: fs.Dirent[];
@@ -62,10 +81,67 @@ function findCsprojFiles(root: string): string[] {
         if (!SKIP_DIRS.has(e.name.toLowerCase()) && !isNestedRepo(p)) walk(p);
       } else if (e.name.endsWith(".csproj")) {
         out.push(path.join(dir, e.name));
+      } else if (isBuildSettingsFile(e.name) || MSBUILD_FILE_RE.test(e.name)) {
+        buildFiles.push(path.join(dir, e.name));
       }
     }
   };
   walk(root);
+  return out;
+}
+
+/**
+ * Files MSBuild, the SDK or NuGet pick up by name from a project's directory
+ * or any directory above it, without a project importing them:
+ * Directory.Build.props/.targets (imported by Microsoft.Common.props/
+ * .targets), Directory.Build.rsp (msbuild switches), Directory.Packages.props
+ * (central package versions), global.json (SDK and MSBuild SDK versions, test
+ * runner), nuget.config (package sources), .editorconfig/.globalconfig
+ * (analyzer options and severities: an error severity fails the build). The
+ * edit filter (editKinds.ts) uses this same list.
+ */
+export const BUILD_SETTINGS_NAMES = [
+  "Directory.Build.props",
+  "Directory.Build.targets",
+  "Directory.Build.rsp",
+  "Directory.Packages.props",
+  "global.json",
+  "nuget.config",
+  ".editorconfig",
+  ".globalconfig",
+];
+const BUILD_SETTINGS_LOWER = new Set(BUILD_SETTINGS_NAMES.map((n) => n.toLowerCase()));
+
+/** Whether a file (path or name) is a build settings file (BUILD_SETTINGS_NAMES, any case). */
+export function isBuildSettingsFile(file: string): boolean {
+  return BUILD_SETTINGS_LOWER.has(path.basename(file).toLowerCase());
+}
+
+const MSBUILD_FILE_RE = /\.(props|targets)$/i;
+const IMPORT_RE = /<Import\s[^>]*>/gi;
+const IMPORT_PROJECT_RE = /\sProject\s*=\s*"([^"]+)"/i;
+
+/**
+ * The files `content` (an MSBuild file at `file`) imports by a path this scan
+ * can resolve: relative, absolute, or under $(MSBuildThisFileDirectory) (and
+ * $(MSBuildProjectDirectory) when the file is the project). Imports through
+ * other properties, SDKs or wildcards are not followed; the rule for files
+ * outside every project (projectsUsingBuildFile) covers what they reach.
+ */
+export function resolvableImports(file: string, content: string, projectDir?: string): string[] {
+  const out: string[] = [];
+  const here = path.dirname(file);
+  for (const m of content.matchAll(IMPORT_RE)) {
+    const project = m[0].match(IMPORT_PROJECT_RE);
+    // An SDK import resolves inside the SDK, not next to this file.
+    if (!project || /\sSdk\s*=/i.test(m[0])) continue;
+    let p = project[1].trim();
+    p = p.replace(/\$\(MSBuildThisFileDirectory\)/gi, here + path.sep);
+    if (projectDir) p = p.replace(/\$\(MSBuildProjectDirectory\)/gi, projectDir + path.sep);
+    if (p === "" || /[$%@*?]/.test(p)) continue;
+    p = p.split("\\").join(path.sep).split("/").join(path.sep);
+    out.push(path.resolve(here, p));
+  }
   return out;
 }
 
@@ -97,7 +173,8 @@ function norm(p: string): string {
 
 export function buildProjectGraph(root: string): ProjectGraph {
   const projects = new Map<string, ProjectInfo>();
-  for (const csproj of findCsprojFiles(root)) {
+  const candidates: string[] = [];
+  for (const csproj of findCsprojFiles(root, candidates)) {
     let content = "";
     try {
       content = fs.readFileSync(csproj, "utf8");
@@ -119,6 +196,7 @@ export function buildProjectGraph(root: string): ProjectGraph {
       references: refs,
       isTestProject: TEST_PACKAGE_RE.test(content) || usesMtpRunner(content),
       usesMtpRunner: usesMtpRunner(content),
+      imports: resolvableImports(csproj, content, path.dirname(csproj)),
     });
   }
 
@@ -130,7 +208,137 @@ export function buildProjectGraph(root: string): ProjectGraph {
       referencedBy.get(rk)!.add(key);
     }
   }
-  return { root, projects, referencedBy };
+  const graph: ProjectGraph = { root, projects, referencedBy };
+  attachBuildInputs(graph, candidates);
+  return graph;
+}
+
+/**
+ * Work out the shared MSBuild inputs of every project (ProjectInfo.buildInputs)
+ * from the files the scan found: build settings files anywhere, .props/
+ * .targets outside every project, plus what those and the csproj files import.
+ */
+function attachBuildInputs(graph: ProjectGraph, candidates: string[]): void {
+  const buildFiles = candidates.filter((f) => isBuildSettingsFile(f) || !projectForFile(graph, f));
+  graph.buildFiles = buildFiles;
+  // Imports of the shared files themselves (a Directory.Build.props pulling
+  // in build/common.props): the imported file applies wherever its importer does.
+  const importedBy = new Map<string, { file: string; importers: string[] }>();
+  for (const f of buildFiles) {
+    if (!MSBUILD_FILE_RE.test(f)) continue;
+    let content = "";
+    try {
+      content = fs.readFileSync(f, "utf8");
+    } catch {
+      continue;
+    }
+    for (const imp of resolvableImports(f, content)) {
+      const k = norm(imp);
+      if (!importedBy.has(k)) importedBy.set(k, { file: imp, importers: [] });
+      importedBy.get(k)!.importers.push(f);
+    }
+  }
+  graph.importedBy = importedBy;
+
+  const inputs = new Map<string, Map<string, string>>();
+  for (const p of graph.projects.values()) inputs.set(norm(p.csproj), new Map());
+  const add = (p: ProjectInfo, f: string) => {
+    // Stamped files under the project's own directory are in its own walk already.
+    if (isInside(f, p.dir) && STAMP_FILE_RE.test(path.basename(f))) return;
+    inputs.get(norm(p.csproj))!.set(norm(f), f);
+  };
+  const seen = new Set<string>();
+  for (const f of [...buildFiles, ...[...importedBy.values()].map((v) => v.file)]) {
+    if (seen.has(norm(f))) continue;
+    seen.add(norm(f));
+    for (const p of projectsUsingBuildFile(graph, f) ?? []) add(p, f);
+  }
+  for (const p of graph.projects.values()) {
+    for (const imp of p.imports ?? []) add(p, imp);
+    p.buildInputs = [...inputs.get(norm(p.csproj))!.values()].sort();
+  }
+}
+
+function isInside(file: string, dir: string): boolean {
+  const rel = path.relative(dir, file);
+  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+}
+
+/**
+ * The projects an edit to `file` (absolute; existing or deleted) can change
+ * the build of, when it is a shared MSBuild input; undefined for any other
+ * file (the caller's ordinary ownership rule applies). Over-selects rather
+ * than under-selects:
+ *
+ * - a build settings file (BUILD_SETTINGS_NAMES) applies to every project at
+ *   or below its directory. MSBuild only imports the nearest Directory.Build.*
+ *   file, but a nearer one often imports its parent, so the nearest-file rule
+ *   is not used to narrow this down;
+ * - a .props/.targets file outside every project directory applies to every
+ *   project: Directory.Build.props, a csproj or an SDK may import it through
+ *   a path this scan cannot resolve;
+ * - a file a csproj imports by a resolvable path applies to that project, and
+ *   one a shared MSBuild file imports applies wherever that file does.
+ *
+ * An empty list means a shared input that no project picks up (a global.json
+ * in a docs folder).
+ */
+export function projectsUsingBuildFile(graph: ProjectGraph, file: string, depth = 0): ProjectInfo[] | undefined {
+  const found = new Map<string, ProjectInfo>();
+  let shared = false;
+  if (isBuildSettingsFile(file)) {
+    shared = true;
+    const dir = path.dirname(file);
+    for (const p of graph.projects.values()) if (isInside(p.dir, dir)) found.set(norm(p.csproj), p);
+  } else if (MSBUILD_FILE_RE.test(file) && !projectForFile(graph, file)) {
+    shared = true;
+    for (const p of graph.projects.values()) found.set(norm(p.csproj), p);
+  }
+  const k = norm(file);
+  for (const p of graph.projects.values()) {
+    if ((p.imports ?? []).some((i) => norm(i) === k)) {
+      shared = true;
+      found.set(norm(p.csproj), p);
+    }
+  }
+  if (depth < 8) {
+    for (const importer of graph.importedBy?.get(k)?.importers ?? []) {
+      const via = projectsUsingBuildFile(graph, importer, depth + 1);
+      if (!via) continue;
+      shared = true;
+      for (const p of via) found.set(norm(p.csproj), p);
+    }
+  }
+  return shared ? [...found.values()] : undefined;
+}
+
+/**
+ * Why projects ran in full because shared MSBuild inputs changed (AffectedSet
+ * buildFiles); undefined when none did. One sentence for logs and reports.
+ */
+export function buildFilesDetail(buildFiles: string[] | undefined): string | undefined {
+  if (!buildFiles || buildFiles.length === 0) return undefined;
+  const shown = buildFiles.slice(0, 3).join(", ") + (buildFiles.length > 3 ? `, +${buildFiles.length - 3} more` : "");
+  return (
+    `shared MSBuild/SDK settings changed (${shown}): ` +
+    "every project they apply to was rebuilt and its dependent test projects ran in full"
+  );
+}
+
+/** Test projects that are, or (transitively) reference, any of `starts`. */
+export function dependentTestProjects(graph: ProjectGraph, starts: ProjectInfo[]): ProjectInfo[] {
+  const seen = new Set<string>(starts.map((s) => norm(s.csproj)));
+  const queue = [...seen];
+  while (queue.length) {
+    const cur = queue.shift()!;
+    for (const parent of graph.referencedBy.get(cur) ?? []) {
+      if (!seen.has(parent)) {
+        seen.add(parent);
+        queue.push(parent);
+      }
+    }
+  }
+  return [...seen].map((k) => graph.projects.get(k)!).filter((p) => p && p.isTestProject);
 }
 
 /** Find the project whose directory contains the given file (nearest ancestor wins). */
@@ -148,20 +356,7 @@ export function projectForFile(graph: ProjectGraph, file: string): ProjectInfo |
 export function affectedTestProjects(graph: ProjectGraph, file: string): ProjectInfo[] {
   const start = projectForFile(graph, file);
   if (!start) return [...graph.projects.values()].filter((p) => p.isTestProject);
-  const seen = new Set<string>([norm(start.csproj)]);
-  const queue = [norm(start.csproj)];
-  while (queue.length) {
-    const cur = queue.shift()!;
-    for (const parent of graph.referencedBy.get(cur) ?? []) {
-      if (!seen.has(parent)) {
-        seen.add(parent);
-        queue.push(parent);
-      }
-    }
-  }
-  return [...seen]
-    .map((k) => graph.projects.get(k)!)
-    .filter((p) => p && p.isTestProject);
+  return dependentTestProjects(graph, [start]);
 }
 
 export function testProjects(graph: ProjectGraph): ProjectInfo[] {
@@ -181,9 +376,11 @@ export function testProjects(graph: ProjectGraph): ProjectInfo[] {
  * tree passed (#43). The list is intentionally a superset of the build-
  * relevant set in editKinds.ts (FALLBACK_FILE_RE): extra extensions cost a
  * cheap incremental no-op rebuild at worst, a missed one costs a red lie.
+ * `.editorconfig`, `.globalconfig` and `.rsp` are build settings files
+ * (BUILD_SETTINGS_NAMES) with no other extension to match.
  */
 const STAMP_FILE_RE =
-  /\.(cs|csproj|props|targets|razor|cshtml|resx|config|json|xml|xsl|xsd|txt|sql|tsql|csv|md|html|htm|yml|yaml)$/i;
+  /\.(cs|csproj|props|targets|razor|cshtml|resx|config|json|xml|xsl|xsd|txt|sql|tsql|csv|md|html|htm|yml|yaml|editorconfig|globalconfig|rsp)$/i;
 
 /**
  * Freshness stamp for a project INCLUDING everything it transitively
@@ -236,7 +433,20 @@ export function stampNewestMs(stamp: string): number {
  * never registers — and content files count, so out-of-session fixture edits
  * are visible at startup just like code edits (#43).
  */
-export function sourceFingerprints(root: string, dir: string, into: Map<string, string> = new Map()): Map<string, string> {
+export function sourceFingerprints(
+  root: string,
+  dir: string,
+  into: Map<string, string> = new Map(),
+  extra: string[] = []
+): Map<string, string> {
+  for (const f of extra) {
+    try {
+      const s = fs.statSync(f);
+      into.set(path.relative(root, f).split(path.sep).join("/"), `${Math.round(s.mtimeMs)}:${s.size}`);
+    } catch {
+      /* not there (an import of a file that does not exist): nothing to fingerprint */
+    }
+  }
   let entries: fs.Dirent[];
   try {
     entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -259,9 +469,34 @@ export function sourceFingerprints(root: string, dir: string, into: Map<string, 
   return into;
 }
 
-export function sourceStamp(projectDir: string): string {
+/**
+ * A project's freshness stamp: sourceStamp of its directory plus the shared
+ * MSBuild inputs above or beside it (ProjectInfo.buildInputs), so an edit to
+ * a Directory.Build.props next to the solution moves the stamp of every
+ * project it applies to. `tree` maps a path of the scanned tree to the tree
+ * being stamped (the shadow, a sibling checkout); default: the same tree.
+ */
+export function projectStamp(info: ProjectInfo, tree: (p: string) => string = (p) => p): string {
+  return sourceStamp(tree(info.dir), (info.buildInputs ?? []).map(tree));
+}
+
+/** sourceFingerprints of a project directory plus its shared MSBuild inputs (see projectStamp). */
+export function projectFingerprints(root: string, info: ProjectInfo, into: Map<string, string> = new Map()): Map<string, string> {
+  return sourceFingerprints(root, info.dir, into, info.buildInputs ?? []);
+}
+
+export function sourceStamp(projectDir: string, extra: string[] = []): string {
   let newest = 0;
   const rels: string[] = [];
+  for (const f of extra) {
+    try {
+      const m = fs.statSync(f).mtimeMs;
+      if (m > newest) newest = m;
+      rels.push(path.relative(projectDir, f).split(path.sep).join("/"));
+    } catch {
+      /* not there: absent from the digest, so creating it moves the stamp */
+    }
+  }
   const walk = (dir: string) => {
     let entries: fs.Dirent[];
     try {

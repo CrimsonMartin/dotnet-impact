@@ -210,6 +210,7 @@ function renderHuman(r: RunReport, strict: boolean, cliFlag: string): void {
           (r.fallbackProjects.length ? ` + ${r.fallbackProjects.length} full projects` : "") +
           `, ${secs})`
       );
+      if (r.detail) out(r.detail);
       return;
     case "build-failed":
     case "failed": {

@@ -233,7 +233,10 @@ export function explicitRunText(report: HookRunReport, label: string): string {
   const mapNote = auto ? ` (impact map ${auto} first)` : "";
   switch (report.status) {
     case "passed":
-      return `impact: ${s.passed} affected test(s) passed${where}${s.skipped ? ` (${s.skipped} skipped)` : ""}${mapNote}.`;
+      return (
+        `impact: ${s.passed} affected test(s) passed${where}${s.skipped ? ` (${s.skipped} skipped)` : ""}${mapNote}.` +
+        (report.detail ? ` (${report.detail.replace(/\s+/g, " ").trim().slice(0, 300)})` : "")
+      );
     case "nothing-affected":
       return `impact: no test is affected by the changes${where}${mapNote}.`;
     default: {
@@ -369,7 +372,7 @@ export class PiImpactSession {
       return {
         failing: false,
         notice:
-          "impact: C# edits are not being tested: no `impact` CLI found. `npm install -g dotnet-impact`," +
+          "impact: edits are not being tested: no `impact` CLI found. `npm install -g dotnet-impact`," +
           " or install the extension with `pi install npm:dotnet-impact`.",
       };
     }

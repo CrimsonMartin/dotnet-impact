@@ -121,7 +121,8 @@ export function hookOutputFor(report: HookRunReport, file: string): HookOutput |
       return context(
         `impact: ${s.passed} affected test(s) passed after the edit to ${rel}` +
           (s.skipped ? ` (${s.skipped} skipped)` : "") +
-          "."
+          "." +
+          (report.detail ? ` (${oneLine(report.detail, 300)})` : "")
       );
     case "not-verified": {
       const hint =

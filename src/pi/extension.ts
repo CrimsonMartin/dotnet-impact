@@ -11,7 +11,8 @@ import {
 
 /**
  * Impact for pi (https://pi.dev): runs the tests affected by the agent's
- * C# edits and tells the model when they fail. See docs/agents.md, "pi".
+ * edits to .NET code, project and build files and tells the model when
+ * they fail. See docs/agents.md, "pi".
  *
  * pi loads this file through jiti (`pi.extensions` in the dotnet-impact
  * package manifest). It imports nothing from pi: the few API members it
