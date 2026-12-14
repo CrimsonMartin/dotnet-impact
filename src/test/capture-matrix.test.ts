@@ -39,7 +39,12 @@ test("file capture matrix", { skip: !which, timeout: 4 * 60 * 60_000 }, async ()
   const tfms = process.env.IMPACT_CAPTURE_TFMS ? process.env.IMPACT_CAPTURE_TFMS.split(",") : availableTfms();
   if (tfms.length === 0) throw new Error("no target framework is buildable and runnable here (dotnet --list-sdks / --list-runtimes)");
   const osName = `${process.platform}-${process.arch}`;
-  const jobs = combos.flatMap((c) => tfms.map((tfm) => ({ c, tfm })));
+  // Plus one cell per job with capture forced to fail (IMPACT_CAPTURE_FORCE_FAIL):
+  // the fallback path, asserted on every OS.
+  const jobs: Array<{ c: (typeof combos)[number]; tfm: string; forced?: boolean }> = [
+    ...combos.flatMap((c) => tfms.map((tfm) => ({ c, tfm }))),
+    { c: combos[0], tfm: tfms[tfms.length - 1], forced: true },
+  ];
   const cells: Cell[] = [];
   const out = process.env.IMPACT_CAPTURE_MATRIX_OUT ?? path.resolve("capture-matrix.json");
   const parallel = Number(process.env.IMPACT_CAPTURE_PARALLEL ?? 2) || 1;
@@ -53,13 +58,23 @@ test("file capture matrix", { skip: !which, timeout: 4 * 60 * 60_000 }, async ()
         // Real path: on macOS the temp dir is under /var, a symlink to /private/var.
         const cacheDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "impact-cm-cache-")));
         const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), `impact-cm-${job.c.framework}-${job.c.host}-`)));
-        const cell: Cell = { os: osName, framework: job.c.framework, host: job.c.host, tfm: job.tfm, outcome: "failed", detail: "", seconds: 0 };
+        const cell: Cell = {
+          os: osName,
+          framework: job.c.framework,
+          host: job.forced ? `${job.c.host} (forced unsupported)` : job.c.host,
+          tfm: job.tfm,
+          outcome: "failed",
+          detail: "",
+          seconds: 0,
+        };
         try {
           const r = await runCaptureScenario(job.c, [job.tfm], {
+            forceFail: job.forced,
             cacheDir,
             root,
             log: (m) => console.log(m),
           });
+          if (job.forced && r.outcome !== "unsupported") throw new Error(`forced failure must fall back, got ${r.outcome}`);
           cell.outcome = r.outcome;
           cell.detail = r.detail;
         } catch (e) {
