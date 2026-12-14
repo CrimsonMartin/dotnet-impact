@@ -47,7 +47,7 @@ What the agent should do with it:
 | 0 | `nothing-affected` | no test depends on the change | carry on |
 | 1 | `failed` | affected tests fail | fix what `failures` lists (`file`/`line` point at the test); change the test only when the behaviour change is intended |
 | 1 | `build-failed` | the code does not compile; no tests ran | fix `buildErrors` first |
-| 3 | `not-verified` | nothing was verified; `reason` says why | `no-map` (only with `--no-build-map`, or no test projects): run `impact build-map` once. `lock-busy`: another run holds the shadow worktree, retry (or pass `--wait-lock`). `timeout`: retry with a larger `--timeout` or fewer files. Never report the change as tested |
+| 3 | `not-verified` | nothing was verified; `reason` says why | `no-map` (only with `--no-build-map`, or no test projects): run `impact build-map` once. `lock-busy`: another run holds the shadow worktree, retry (or pass `--wait-lock`). `timeout`: retry with a larger `--timeout` or fewer files; when `detail` names the test-run timeout, a test hangs. `no-results`: selected tests reported no result (a test host died, or a class renamed since the map was built). Never report the change as tested |
 | 2 | – | bad command line | fix the command |
 
 `--strict` (alias `--ci`) is what makes "not verified" a distinct exit 3.

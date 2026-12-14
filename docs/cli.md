@@ -101,13 +101,14 @@ impact cannot resolve may match any file.
 | 3 | **not verified**, only with `--strict` (see below) |
 | 130 / 143 | interrupted by SIGINT / SIGTERM |
 
-A run is **not verified** when tests that should have run did not run:
+A run is **not verified** when tests that should have run did not run, or did not report results:
 
 | `reason` | When |
 |---|---|
 | `no-map` | there is no impact map, and the run did not build one: the automatic map build is off (`--no-build-map`, `IMPACT_NO_AUTO_MAP=1`), or the repository has no test projects; run `impact build-map` |
 | `lock-busy` | another impact process held the shadow worktree past `--wait-lock` |
-| `timeout` | `--timeout` ran out |
+| `timeout` | `--timeout` ran out, or a test invocation ran past the test-run timeout (`IMPACT_TEST_TIMEOUT`, default 600 s) and was killed with its test host; `detail` names which and how long |
+| `no-results` | tests were selected but results are missing: a selected class reported no result, or a test process exited 0 without reporting any |
 | `interrupted` | SIGINT/SIGTERM (exit 130/143 regardless of `--strict`) |
 | `dotnet-missing` | no `dotnet` executable was found |
 | `no-commits` | the repository has no commits yet |
@@ -386,6 +387,7 @@ outside a git repository.
 | `IMPACT_DAEMON=1` | `impact run` starts an `impact serve` daemon when none is running (as `--daemon`) |
 | `IMPACT_NO_DAEMON=1` | `impact run` ignores a running daemon (as `--no-daemon`) |
 | `IMPACT_NO_AUTO_MAP=1` | `impact run` does not build a missing map (as `--no-build-map`) |
+| `IMPACT_TEST_TIMEOUT` | seconds one test invocation may run before it is killed and the run reports `not-verified`/`timeout` (default 600; read by `impact serve` from its own environment) |
 | `IMPACT_SEED=0`, `IMPACT_SEED_BUILD=0` | no seeding of a new cache from a sibling checkout, or no seeding of its build outputs ([worktrees.md](worktrees.md)) |
 | `IMPACT_FILE_CAPTURE=0` / `=1` | file capture off / on, over `dotnetImpact.fileCapture` ([file-capture.md](file-capture.md)) |
 | `IMPACT_CAPTURE_FORCE_FAIL=1` | file capture reports every test process unsupported (a test seam: everything falls back to whole projects) |

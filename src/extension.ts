@@ -8,8 +8,8 @@ import { LocateCache } from "./core/locateCache";
 import { buildTreeModel, locateCacheFor } from "./core/treeModel";
 import { testProjects } from "./core/projects";
 import { KnownResult, pruneKnownResults, replayEvents } from "./core/replay";
-import { AffectedSet, DiagnosticsEvent, Runner, TestOutcome } from "./core/runner";
-import { classVerdicts, failureLocation } from "./core/trx";
+import { AffectedSet, DiagnosticsEvent, RunGap, Runner, TestOutcome } from "./core/runner";
+import { classesWithoutResults, classVerdicts, failureLocation } from "./core/trx";
 import { cacheDirFor, setDotnetPath, toRepoRelative } from "./core/util";
 import { WarmCoverage } from "./core/coverageSession";
 import { MtpSessionRunner } from "./core/mtpSession";
@@ -845,17 +845,22 @@ async function doRun(
     if (result.cancelled) {
       updateStatus("superseded");
     } else {
-      // Settle the counter at all/all: everything not run reports its last state.
-      if (subset) replayKnownSuite(run, reported);
+      const unresolved = settleUnresolved(run, affected, result.outcomes, result.gaps);
+      // Settle the counter at all/all: everything not run reports its last
+      // state. Never for tests this run selected but got no result for: a
+      // replayed earlier pass would paint them green unverified.
+      if (subset && unresolved.replay) replayKnownSuite(run, new Set([...reported, ...unresolved.skipMethods]));
       const failing = result.outcomes.filter((o) => !o.passed && !o.skipped).length;
       updateStatus(
-        result.ok
-          ? `✓ ${result.outcomes.length} tests (${affected.classes.length} classes)`
-          : failing > 0
-            ? `✗ ${failing} failing`
-            : // Not-ok with zero red tests means the build itself broke —
-              // "0 failing" would read as green.
-              `✗ build failed (${totalBuildErrors()} errors)`
+        failing > 0
+          ? `✗ ${failing} failing`
+          : unresolved.status
+            ? unresolved.status
+            : result.ok
+              ? `✓ ${result.outcomes.length} tests (${affected.classes.length} classes)`
+              : // Not-ok with zero red tests means the build itself broke —
+                // "0 failing" would read as green.
+                `✗ build failed (${totalBuildErrors()} errors)`
       );
       // Live map refresh: re-collect coverage for what just ran, in the background.
       const cfg = vscode.workspace.getConfiguration("dotnetImpact");
@@ -949,11 +954,17 @@ async function doCoverageRun(request: vscode.TestRunRequest, signal: AbortSignal
         run.addCoverage(vscode.FileCoverage.fromDetails(uri, statements));
       }
       coverageDetails.set(run, details);
-      if (subset) replayKnownSuite(run, reported);
+      const unresolved = settleUnresolved(run, affected, result.outcomes, undefined);
+      if (subset && unresolved.replay) replayKnownSuite(run, new Set([...reported, ...unresolved.skipMethods]));
+      const failing = result.outcomes.filter((o) => !o.passed && !o.skipped).length;
       updateStatus(
-        result.ok
-          ? `✓ ${result.outcomes.length} tests, coverage on ${details.size} files`
-          : `✗ ${result.outcomes.filter((o) => !o.passed && !o.skipped).length} failing`
+        failing > 0
+          ? `✗ ${failing} failing`
+          : unresolved.status
+            ? unresolved.status
+            : result.ok
+              ? `✓ ${result.outcomes.length} tests, coverage on ${details.size} files`
+              : `✗ ${failing} failing`
       );
     }
     output.appendLine(result.output);
@@ -1026,12 +1037,58 @@ function affectedFromSelection(include: readonly vscode.TestItem[]): AffectedSet
  * rest of the suite keeps its icons (see core/replay.ts for the v0.1.2
  * lesson). Items that end without a result are reset by run.end().
  */
-function markRunning(run: vscode.TestRun, affected: AffectedSet): void {
+/** Classes a run covers: the selected ones plus every known class of a project run in full. */
+function classesOfRun(affected: AffectedSet): { selected: string[]; fallback: string[] } {
   const fallbackRels = new Set(
     affected.fallbackProjects.map((p) => toRepoRelative(runner!.repoRoot, p.csproj))
   );
-  const classes = new Set(affected.classes);
-  for (const [cls, rel] of classOwners) if (fallbackRels.has(rel)) classes.add(cls);
+  const selected = new Set(affected.classes);
+  const fallback: string[] = [];
+  for (const [cls, rel] of classOwners) if (fallbackRels.has(rel) && !selected.has(cls)) fallback.push(cls);
+  return { selected: [...selected], fallback };
+}
+
+/**
+ * Selected classes the run produced no result for (a hung test killed on the
+ * test-run timeout, a test host that died, a class the map still names) are
+ * marked errored instead of left to an earlier verdict, and the status bar
+ * says the run is not verified. Classes of whole-project runs count only
+ * when an invocation reported a gap: a project run normally speaks for
+ * itself. `replay` is false when the run had gaps: then nothing is replayed.
+ */
+function settleUnresolved(
+  run: vscode.TestRun,
+  affected: AffectedSet,
+  outcomes: TestOutcome[],
+  gaps: RunGap[] | undefined
+): { status?: string; skipMethods: string[]; replay: boolean } {
+  const { selected, fallback } = classesOfRun(affected);
+  const hasGaps = (gaps?.length ?? 0) > 0;
+  const missing = classesWithoutResults([...selected, ...(hasGaps ? fallback : [])], outcomes);
+  const timedOut = gaps?.find((g) => g.kind === "timeout");
+  const why = timedOut?.detail ?? gaps?.[0]?.detail ?? "the test run returned no result for this class";
+  const skipMethods: string[] = [];
+  for (const cls of missing) {
+    for (const [fqn, r] of knownResults) if (r.classFqn === cls) skipMethods.push(fqn);
+    const item = findClassItem(cls);
+    if (!item) continue;
+    const msg = new vscode.TestMessage(`not verified: ${why}`);
+    item.children.forEach((m) => run.errored(m, msg));
+    run.errored(item, msg);
+  }
+  if (missing.length > 0) output.appendLine(`not verified: no results for ${missing.join(", ")} (${why})`);
+  for (const g of gaps ?? []) output.appendLine(`not verified: ${g.detail}`);
+  const status =
+    missing.length > 0 || hasGaps
+      ? `⚠ not verified: ${timedOut ? "test run timed out" : "no test results"}` +
+        (missing.length > 0 ? ` (${missing.length} classes)` : "")
+      : undefined;
+  return { status, skipMethods, replay: !hasGaps };
+}
+
+function markRunning(run: vscode.TestRun, affected: AffectedSet): void {
+  const { selected, fallback } = classesOfRun(affected);
+  const classes = new Set([...selected, ...fallback]);
   for (const cls of classes) {
     const item = findClassItem(cls);
     if (!item) continue;

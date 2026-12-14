@@ -8,6 +8,8 @@
 //   -> {"id":1,"cmd":"run","dll":"/abs/Tests.dll","filter":"FullyQualifiedName~Ns.Cls."}
 //   <- {"id":1,"type":"results","tests":[{"fqn":"...","display":"...","outcome":"passed|failed|skipped","durationMs":12,"message":null}]}
 //   <- {"id":1,"type":"done","ok":true}
+//      optional "timeoutMs" on run (default 10 min); a run that outlives it
+//      answers "timedOut":true (results so far already sent) and the helper exits.
 //   -> {"id":2,"cmd":"release","dll":"..."}   stop the session for a dll (before rebuild)
 //   <- {"id":2,"type":"done","ok":true}
 //   -> {"id":3,"cmd":"shutdown"}
@@ -194,6 +196,9 @@ while ((line = Console.ReadLine()) != null)
         {
             var dll = root.GetProperty("dll").GetString()!;
             var filter = root.TryGetProperty("filter", out var f) ? f.GetString() : null;
+            var timeoutMs = root.TryGetProperty("timeoutMs", out var tm) && tm.TryGetInt64(out var tms) && tms > 0
+                ? tms
+                : (long)TimeSpan.FromMinutes(10).TotalMilliseconds;
             if (!File.Exists(dll))
             {
                 Emit(new { id, type = "done", ok = false, error = $"not found: {dll}" });
@@ -206,10 +211,10 @@ while ((line = Console.ReadLine()) != null)
                 wrapper.RunTests(new[] { dll }, RunSettings, options, sessionInfo, run);
             else
                 wrapper.RunTests(new[] { dll }, RunSettings, options, run);
-            var finished = run.Done.Wait(TimeSpan.FromMinutes(10));
+            var finished = run.Done.Wait(TimeSpan.FromMilliseconds(timeoutMs));
             if (run.Aborted && sessions.TryGetValue(dll, out var st)) TryStop(dll, st.Info);
             // An aborted run (testhost crash) must never read as green.
-            Emit(new { id, type = "done", ok = finished && !run.HadError && !run.Aborted, error = run.Error });
+            Emit(new { id, type = "done", ok = finished && !run.HadError && !run.Aborted, error = run.Error, timedOut = !finished });
             if (!finished)
             {
                 // The wrapper is still busy with the timed-out run and is not

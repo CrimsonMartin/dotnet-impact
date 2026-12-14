@@ -1,6 +1,6 @@
 import { classOf } from "./discover";
 import { TestOutcome } from "./trx";
-import { exec } from "./util";
+import { exec, testRunTimeoutMs } from "./util";
 
 /**
  * Microsoft.Testing.Platform support: the exec fallback surfaces.
@@ -123,7 +123,8 @@ export async function mtpRun(
   cwd: string,
   signal?: AbortSignal,
   /** Extra environment for the test app (the file-capture hook). */
-  env?: Record<string, string>
-): Promise<{ code: number; stdout: string; stderr: string }> {
-  return exec("dotnet", ["exec", dll], cwd, 10 * 60_000, signal, env);
+  env?: Record<string, string>,
+  timeoutMs = testRunTimeoutMs()
+): Promise<{ code: number; stdout: string; stderr: string; timedOut?: boolean }> {
+  return exec("dotnet", ["exec", dll], cwd, timeoutMs, signal, env);
 }

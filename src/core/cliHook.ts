@@ -125,17 +125,22 @@ export function hookOutputFor(report: HookRunReport, file: string): HookOutput |
           (report.detail ? ` (${oneLine(report.detail, 300)})` : "")
       );
     case "not-verified": {
+      // Tests ran but never reported (a test hung past the test-run timeout,
+      // a host died): not a budget problem, and not "no tests ran".
+      const incomplete = report.reason === "no-results" || isTestRunTimeout(report);
       const hint =
         report.reason === "no-map"
           ? " This checkout has no impact map yet and the hook does not build it (a one-time step of about a" +
             " solution build plus test discovery); run `impact run` once (it builds the map) or `impact build-map`."
-          : report.reason === "timeout"
-            ? " The run hit the hook's time budget."
-            : "";
+          : incomplete
+            ? " The affected tests started but did not all report a result; a test may hang."
+            : report.reason === "timeout"
+              ? " The run hit the hook's time budget."
+              : "";
       return context(
         `impact: the edit to ${rel} was not verified (${report.reason ?? "unknown"}` +
           (report.detail ? `: ${oneLine(report.detail, 200)}` : "") +
-          `).${hint} No tests ran for it.`
+          `).${hint} ${incomplete ? "Treat the edit as untested." : "No tests ran for it."}`
       );
     }
     case "build-failed": {
@@ -162,6 +167,11 @@ export function hookOutputFor(report: HookRunReport, file: string): HookOutput |
     }
   }
   return undefined;
+}
+
+/** A `timeout` from a test invocation that outlived the test-run timeout, not from the caller's --timeout. */
+export function isTestRunTimeout(report: { reason?: string; detail?: string }): boolean {
+  return report.reason === "timeout" && /test-run timeout/.test(report.detail ?? "");
 }
 
 function block(reason: string): HookOutput {

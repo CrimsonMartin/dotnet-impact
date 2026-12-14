@@ -1,7 +1,7 @@
 import { spawn } from "child_process";
 import * as fs from "fs";
 import * as path from "path";
-import { HOOK_KILL_GRACE_S, HookRunReport, hookOutputFor, parseReport } from "./cliHook";
+import { HOOK_KILL_GRACE_S, HookRunReport, hookOutputFor, isTestRunTimeout, parseReport } from "./cliHook";
 import {
   cachedEditFilterDeps,
   EditFilterDeps,
@@ -241,6 +241,9 @@ export function explicitRunText(report: HookRunReport, label: string): string {
       return `impact: no test is affected by the changes${where}${mapNote}.`;
     default: {
       const detail = report.detail ? `: ${report.detail.replace(/\s+/g, " ").trim().slice(0, 200)}` : "";
+      if (report.reason === "no-results" || isTestRunTimeout(report)) {
+        return `impact: not verified (${report.reason}${detail}); the affected tests did not all report a result (a test may hang). Do not treat the change as tested.`;
+      }
       const hint =
         report.reason === "timeout"
           ? " Retry, or set IMPACT_PI_EXPLICIT_TIMEOUT higher."

@@ -1,9 +1,9 @@
 import { ChildProcess, spawn } from "child_process";
 import * as fs from "fs";
 import * as path from "path";
-import { TestOutcome } from "./runner";
+import type { RunGap, TestOutcome } from "./runner";
 import { ensureSharedHelper } from "./sharedHelpers";
-import { exec, resolveDotnet } from "./util";
+import { exec, formatSeconds, resolveDotnet, testRunTimeoutMs } from "./util";
 
 interface HelperTest {
   fqn: string;
@@ -20,6 +20,8 @@ export interface SessionRunResult {
   ok: boolean;
   outcomes: TestOutcome[];
   output: string;
+  /** The run timed out: `outcomes` are whatever arrived before it was stopped. */
+  gap?: RunGap;
 }
 
 /**
@@ -56,8 +58,12 @@ export function vstestSupportsSessions(vstestDll: string): boolean {
   }
 }
 
-/** Longer than the helper's own limits (session start + 10 min run), so it fires only when the helper is stuck. */
-const RUN_TIMEOUT_MS = 13 * 60 * 1000;
+/**
+ * Client-side limit on top of the run timeout the helper enforces itself
+ * (it also has to start the session first), so it fires only when the
+ * helper is stuck.
+ */
+const RUN_TIMEOUT_SLACK_MS = 3 * 60 * 1000;
 
 /**
  * Persistent test runner: builds and manages the shipped C# helper, which
@@ -80,7 +86,7 @@ export class SessionRunner {
     {
       tests: HelperTest[];
       logs: string[];
-      resolve: (r: { ok: boolean; error?: string; warm?: boolean; started?: boolean }) => void;
+      resolve: (r: { ok: boolean; error?: string; warm?: boolean; started?: boolean; timedOut?: boolean }) => void;
     }
   >();
   /** Serializes runs: the helper handles one command at a time. */
@@ -277,6 +283,7 @@ export class SessionRunner {
         message?: string;
         warm?: boolean;
         started?: boolean;
+        timedOut?: boolean;
       };
       try {
         msg = JSON.parse(line);
@@ -293,7 +300,7 @@ export class SessionRunner {
       if (msg.type === "log" && msg.message) p.logs.push(msg.message);
       if (msg.type === "done") {
         this.pending.delete(msg.id!);
-        p.resolve({ ok: msg.ok === true, error: msg.error, warm: msg.warm, started: msg.started });
+        p.resolve({ ok: msg.ok === true, error: msg.error, warm: msg.warm, started: msg.started, timedOut: msg.timedOut === true });
       }
     }
   }
@@ -321,31 +328,53 @@ export class SessionRunner {
       const id = this.nextId++;
       const tests: HelperTest[] = [];
       const logs: string[] = [];
-      const done = new Promise<{ ok: boolean; error?: string }>((resolve) => {
+      const done = new Promise<{ ok: boolean; error?: string; timedOut?: boolean }>((resolve) => {
         this.pending.set(id, { tests, logs, resolve });
       });
+      const timeoutMs = testRunTimeoutMs();
       const onAbort = () => {
         // No per-run cancel in the protocol: kill the helper; it respawns next run.
         this.dispose();
       };
       signal?.addEventListener("abort", onAbort, { once: true });
       this.sessionDlls.add(dll);
-      this.send({ id, cmd: "run", dll, filter });
+      this.send({ id, cmd: "run", dll, filter, timeoutMs });
       let timer: NodeJS.Timeout | undefined;
+      const clientLimit = timeoutMs + RUN_TIMEOUT_SLACK_MS;
       const res = await Promise.race([
         done,
-        new Promise<{ ok: boolean; error?: string }>((resolve) => {
-          timer = setTimeout(() => resolve({ ok: false, error: "session helper did not answer" }), RUN_TIMEOUT_MS);
+        new Promise<{ ok: boolean; error?: string; timedOut?: boolean }>((resolve) => {
+          timer = setTimeout(
+            () => resolve({ ok: false, error: "session helper did not answer", timedOut: true }),
+            clientLimit
+          );
         }),
       ]);
       clearTimeout(timer);
       if (this.pending.delete(id)) {
         // Still pending means the timer won: the helper is stuck. Kill it; the next run respawns it.
-        this.log(`session helper gave no answer for ${RUN_TIMEOUT_MS / 60_000} min; killing it`);
+        this.log(`session helper gave no answer for ${formatSeconds(clientLimit)}; killing it`);
         this.dispose(true);
       }
       signal?.removeEventListener("abort", onAbort);
       if (signal?.aborted) return null;
+      if (res.timedOut) {
+        // A hung test: falling back to dotnet test would only hang again for
+        // as long. Report what arrived; the run is not verified.
+        this.log(`session run of ${path.basename(dll)} timed out after ${formatSeconds(timeoutMs)}`);
+        return {
+          ok: false,
+          outcomes: tests.map(toOutcome),
+          output: logs.length > 0 ? logs.join("\n") + "\n" : "",
+          gap: {
+            kind: "timeout",
+            target: path.basename(dll),
+            detail:
+              `the warm test session running ${path.basename(dll)} ran longer than the ${formatSeconds(timeoutMs)} ` +
+              "test-run timeout (IMPACT_TEST_TIMEOUT) and was stopped",
+          },
+        };
+      }
       if (!res.ok && tests.length === 0) {
         // The reason is in what vstest reported for this run or on the helper's stderr.
         const detail = [...logs, this.stderrTail.join("")].join("\n").trim().slice(0, 1500);
@@ -361,18 +390,7 @@ export class SessionRunner {
           output: `no tests matched${filter ? ` filter: ${filter}` : ""} in ${path.basename(dll)}\n`,
         };
       }
-      const outcomes: TestOutcome[] = tests.map((t) => ({
-        classFqn: classOf(t.fqn),
-        method: t.display || t.fqn,
-        passed: t.outcome === "passed",
-        skipped: t.outcome === "skipped",
-        // Same split as a TRX (message, stack trace separately) when the
-        // helper sends the parts: outcomes, and the CLI report built from
-        // them, are then identical whichever runner produced them.
-        message: t.error !== undefined || t.stack !== undefined ? t.error ?? undefined : t.message ?? undefined,
-        stackTrace: t.stack ?? undefined,
-        durationMs: t.durationMs,
-      }));
+      const outcomes: TestOutcome[] = tests.map(toOutcome);
       return {
         ok: res.ok && outcomes.every((o) => o.passed || o.skipped),
         outcomes,
@@ -477,6 +495,21 @@ export class SessionRunner {
     this.proc = undefined;
     this.starting = null;
   }
+}
+
+function toOutcome(t: HelperTest): TestOutcome {
+  return {
+    classFqn: classOf(t.fqn),
+    method: t.display || t.fqn,
+    passed: t.outcome === "passed",
+    skipped: t.outcome === "skipped",
+    // Same split as a TRX (message, stack trace separately) when the
+    // helper sends the parts: outcomes, and the CLI report built from
+    // them, are then identical whichever runner produced them.
+    message: t.error !== undefined || t.stack !== undefined ? t.error ?? undefined : t.message ?? undefined,
+    stackTrace: t.stack ?? undefined,
+    durationMs: t.durationMs,
+  };
 }
 
 function compareVersions(a: string, b: string): number {

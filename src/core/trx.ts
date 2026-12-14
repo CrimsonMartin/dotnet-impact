@@ -49,6 +49,29 @@ export function classVerdicts(outcomes: TestOutcome[]): Map<string, "passed" | "
   return verdicts;
 }
 
+/**
+ * Selected classes that no outcome speaks for: no passed, failed or skipped
+ * result at all. Matching mirrors the run filter (util.classFilter), which
+ * selects tests whose name contains `Class.` or `Class+`: so nested classes
+ * (`Ns.Outer+Inner`) and parameterized fixtures (`Ns.Fixture(1)`) count for
+ * the class the map selected.
+ */
+export function classesWithoutResults(classes: string[], outcomes: TestOutcome[]): string[] {
+  if (classes.length === 0) return [];
+  const seen = new Set<string>();
+  const names: string[] = [];
+  for (const o of outcomes) {
+    if (seen.has(o.classFqn)) continue;
+    seen.add(o.classFqn);
+    names.push(`${o.classFqn}.`);
+  }
+  return classes.filter((c) => {
+    if (seen.has(c)) return false;
+    const marks = [`${c}.`, `${c}+`, `${c}(`];
+    return !names.some((n) => marks.some((m) => n.includes(m)));
+  });
+}
+
 function decodeXml(s: string): string {
   return s
     .replace(/&quot;/g, '"')

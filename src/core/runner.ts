@@ -50,7 +50,17 @@ import { LearnedBindings, learnedSelection, selectLearningTargets } from "./bind
 import { collectCsFiles, parseRegistrations, resolveSeeds } from "./registrations";
 import { findBuiltDll, findBuiltDlls, StaticMapper } from "./staticmap";
 import { parseTrx, TestOutcome } from "./trx";
-import { cacheDirFor, classFilter, exec, git, parseStatusZ, replaceFileCopy, toRepoRelative } from "./util";
+import {
+  cacheDirFor,
+  classFilter,
+  exec,
+  formatSeconds,
+  git,
+  parseStatusZ,
+  replaceFileCopy,
+  testRunTimeoutMs,
+  toRepoRelative,
+} from "./util";
 import type { SessionRunner } from "./vstestSession";
 import {
   recentRuns,
@@ -91,6 +101,22 @@ export interface RunResult {
   fallbackProjects: string[];
   outcomes: TestOutcome[];
   output: string;
+  /**
+   * Test invocations that ended without a complete result: killed on the
+   * test-run timeout, or finished "successfully" without reporting any
+   * result. Selected classes with no outcome at all are not listed here;
+   * classesWithoutResults (trx.ts) finds those from `outcomes`.
+   */
+  gaps?: RunGap[];
+}
+
+/** One test invocation whose results are missing or incomplete. */
+export interface RunGap {
+  kind: "timeout" | "no-results";
+  /** The project (repo-relative csproj) or test dll the invocation ran. */
+  target: string;
+  /** Human sentence: which limit, how long, what was killed. */
+  detail: string;
 }
 
 /** Keep only files in the repo tree; drop SDK absolute paths and generated code. */
@@ -1912,6 +1938,7 @@ export class Runner {
   ): Promise<RunResult> {
     if (!this.shadow) await this.prepare();
     const outcomes: TestOutcome[] = [];
+    const gaps: RunGap[] = [];
     let output = "";
     let ok = true;
     const why = fallbackDetail(affected);
@@ -2066,6 +2093,12 @@ export class Runner {
     const capEnv = await capturePending;
     /** Test projects that ran this time: any invocation unfiltered, every invocation exited 0. */
     const ran = new Map<string, { full: boolean; ok: boolean }>();
+    /**
+     * Test projects with an invocation that timed out or reported nothing:
+     * its processes were killed or said nothing, so what their capture files
+     * hold is incomplete and no class of the project may count as observed.
+     */
+    const gapped = new Set<string>();
 
     // Failure-first: split mapped classes into a quick red pass and the rest.
     const failedNow = affected.classes.filter((c) => this.lastFailures.has(c));
@@ -2090,7 +2123,18 @@ export class Runner {
     // fallback) must not; the whole run is redone on the build path instead.
     const patchedOnly = fastPatched && (this.hotpatch?.generation ?? 0) > 0;
     let unpatchedProcess = "";
-    const runInvocation = async (inv: { rel: string; filter?: string; classes?: string[] }): Promise<{ ok: boolean; outcomes: TestOutcome[]; output: string; skippedBuild?: boolean }> => {
+    type InvocationResult = {
+      ok: boolean;
+      outcomes: TestOutcome[];
+      output: string;
+      skippedBuild?: boolean;
+      gaps?: RunGap[];
+    };
+    const gapsOf = (results: Array<{ gap?: RunGap }>): RunGap[] | undefined => {
+      const g = results.flatMap((r) => (r.gap ? [r.gap] : []));
+      return g.length > 0 ? g : undefined;
+    };
+    const runInvocation = async (inv: { rel: string; filter?: string; classes?: string[] }): Promise<InvocationResult> => {
       const skips = this.buildFailureSkips(failedBuildRels, inv.rel, inv.classes);
       if (skips) {
         this.logSink(`${inv.rel}: build failed — tests skipped, stale binaries not run`);
@@ -2121,6 +2165,7 @@ export class Runner {
               ok: results.every((r) => r.ok),
               outcomes: results.flatMap((r) => r.outcomes),
               output: results.map((r) => r.output).join(""),
+              gaps: gapsOf(results),
             };
           }
         }
@@ -2135,18 +2180,32 @@ export class Runner {
           const discovered = this.discoveredMethodsFor(inv.rel);
           const results = [];
           for (const dll of dlls) {
-            const r = await mtpRun(dll, this.shadow!.dir, signal, capEnv ?? undefined);
+            const timeoutMs = testRunTimeoutMs();
+            const r = await mtpRun(dll, this.shadow!.dir, signal, capEnv ?? undefined, timeoutMs);
             const parsed = parseMtpRunOutput(r.stdout + r.stderr);
+            // Passes are synthesized from the discovery listing; a killed app
+            // only proves the failures it printed before it died.
+            const outcomes = mtpOutcomes(r.timedOut ? [] : discovered, parsed);
             results.push({
               ok: r.code === 0,
-              outcomes: mtpOutcomes(discovered, parsed),
+              outcomes,
               output: r.stdout + r.stderr,
+              gap: r.timedOut
+                ? {
+                    kind: "timeout" as const,
+                    target: inv.rel,
+                    detail:
+                      `${path.basename(dll)} (Testing.Platform app) ran longer than the ${formatSeconds(timeoutMs)} ` +
+                      "test-run timeout (IMPACT_TEST_TIMEOUT) and was killed",
+                  }
+                : undefined,
             });
           }
           return {
             ok: results.every((r) => r.ok),
             outcomes: results.flatMap((r) => r.outcomes),
             output: results.map((r) => r.output).join(""),
+            gaps: gapsOf(results),
           };
         }
         // No built app found: fall through to dotnet test, whose exit code
@@ -2172,6 +2231,7 @@ export class Runner {
             ok: results.every((r) => r.ok),
             outcomes: results.flatMap((r) => r.outcomes),
             output: results.map((r) => r.output).join(""),
+            gaps: gapsOf(results),
           };
         }
       }
@@ -2206,6 +2266,8 @@ export class Runner {
             ok = ok && (res.ok || signal?.aborted === true);
             output += res.output;
             outcomes.push(...res.outcomes);
+            if (res.gaps && !signal?.aborted) gaps.push(...res.gaps);
+            if (res.gaps) gapped.add(invocations[i].rel);
             if (res.outcomes.length > 0) onPartial?.(res.outcomes);
           }
         })
@@ -2214,7 +2276,9 @@ export class Runner {
 
     // Same rule for a host the test platform replaced on its own (the old
     // one crashed or was killed): it registered after the delta went out.
-    if (patchedOnly && !signal?.aborted) {
+    // A timed-out invocation is not rerun: its hung test would only hang
+    // again; the run reports the timeout instead.
+    if (patchedOnly && !signal?.aborted && !gaps.some((g) => g.kind === "timeout")) {
       unpatchedProcess ||= this.hotpatch!.unpatchedHost() ?? "";
       if (unpatchedProcess) {
         this.logSink(
@@ -2242,6 +2306,7 @@ export class Runner {
       this.saveLastFailures();
       recordRecentRuns(this.repoRoot, allRels);
       // What the test processes opened, as of the code this run tested.
+      for (const rel of gapped) ran.delete(rel);
       this.ingestRun(tTest - 50, Math.min(tStart, this.syncedAtMs || tStart), ran, outcomes);
       // A build just loaded fresh baselines into a service that has yet to
       // emit anything: let it warm up now, after the results are in, rather
@@ -2249,6 +2314,7 @@ export class Runner {
       if (!fastPatched) void this.hotpatch?.prime();
     }
 
+    for (const g of gaps) this.logSink(`not verified: ${g.detail}`);
     return {
       ok,
       cancelled: signal?.aborted === true,
@@ -2256,6 +2322,7 @@ export class Runner {
       fallbackProjects: affected.fallbackProjects.map((p) => p.name),
       outcomes,
       output,
+      ...(gaps.length > 0 ? { gaps } : {}),
     };
   }
 
@@ -2968,9 +3035,10 @@ export class Runner {
     csprojAbs: string,
     extraArgs: string[],
     signal?: AbortSignal
-  ): Promise<{ ok: boolean; outcomes: TestOutcome[]; output: string }> {
+  ): Promise<{ ok: boolean; outcomes: TestOutcome[]; output: string; gaps?: RunGap[] }> {
     const trxDir = path.join(path.dirname(csprojAbs), ".impact-trx");
     fs.rmSync(trxDir, { recursive: true, force: true });
+    const timeoutMs = testRunTimeoutMs();
     const res = await exec(
       "dotnet",
       [
@@ -2986,19 +3054,37 @@ export class Runner {
         trxDir,
       ],
       this.shadow!.dir,
-      10 * 60 * 1000,
+      timeoutMs,
       signal
     );
     const outcomes: TestOutcome[] = [];
+    let trxFiles = 0;
     try {
       for (const f of fs.readdirSync(trxDir).filter((f) => f.endsWith(".trx"))) {
+        trxFiles++;
         outcomes.push(...parseTrx(path.join(trxDir, f)));
       }
     } catch {
       /* no trx produced (build failure) */
     }
     fs.rmSync(trxDir, { recursive: true, force: true });
-    return { ok: res.code === 0, outcomes, output: res.stdout + res.stderr };
+    const target = toRepoRelative(this.shadow!.dir, csprojAbs);
+    let gap: RunGap | undefined;
+    if (res.timedOut) {
+      gap = {
+        kind: "timeout",
+        target,
+        detail:
+          `dotnet test of ${target} ran longer than the ${formatSeconds(timeoutMs)} test-run timeout ` +
+          "(IMPACT_TEST_TIMEOUT) and was killed with its test host",
+      };
+    } else if (res.code === 0 && trxFiles === 0 && !signal?.aborted) {
+      // Exit 0 with no results file: the run reported nothing (a test host
+      // killed from outside, a runner that ignores the TRX logger). Its exit
+      // code alone is no evidence that any selected test passed.
+      gap = { kind: "no-results", target, detail: `dotnet test of ${target} exited 0 without writing any test results` };
+    }
+    return { ok: res.code === 0, outcomes, output: res.stdout + res.stderr, ...(gap ? { gaps: [gap] } : {}) };
   }
 
   /**

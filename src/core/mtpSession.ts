@@ -5,7 +5,7 @@ import * as net from "net";
 import * as path from "path";
 import { classOf } from "./discover";
 import { TestOutcome } from "./trx";
-import { resolveDotnet } from "./util";
+import { formatSeconds, resolveDotnet, testRunTimeoutMs } from "./util";
 import { SessionRunResult } from "./vstestSession";
 
 /**
@@ -76,6 +76,8 @@ class MtpSession {
   /** Per-runId collector for testing/testUpdates/tests streams. */
   private readonly collectors = new Map<string, { nodes: NodeRecord[]; done: () => void }>();
   dead = false;
+  /** Set when a request outlived its limit (the app was killed for it): the limit in ms. */
+  timedOutAfterMs: number | undefined;
   /**
    * size:mtimeMs over every dll in the output dir at spawn. The resident app
    * loaded those bits; a rebuild OR a dependency fan-in copy replacing ANY of
@@ -168,7 +170,7 @@ class MtpSession {
     const abort = () => this.kill("aborted");
     signal?.addEventListener("abort", abort, { once: true });
     try {
-      const nodes = await this.roundTrip("testing/runTests", params);
+      const nodes = await this.roundTrip("testing/runTests", params, testRunTimeoutMs());
       if (nodes === null) return null;
       const outcomes: TestOutcome[] = [];
       for (const raw of nodes) {
@@ -194,7 +196,11 @@ class MtpSession {
   }
 
   /** One request whose result is the accumulated testUpdates stream. */
-  private async roundTrip(method: string, extraParams: Record<string, unknown>): Promise<NodeRecord[] | null> {
+  private async roundTrip(
+    method: string,
+    extraParams: Record<string, unknown>,
+    timeoutMs = REQUEST_TIMEOUT_MS
+  ): Promise<NodeRecord[] | null> {
     if (this.dead || !this.sock) return null;
     const runId = randomUUID(); // the server binds runId as a GUID
     const nodes: NodeRecord[] = [];
@@ -202,7 +208,7 @@ class MtpSession {
     const stream = new Promise<void>((resolve) => (streamDone = resolve));
     this.collectors.set(runId, { nodes, done: streamDone });
     try {
-      const resp = await this.request(method, { runId, ...extraParams });
+      const resp = await this.request(method, { runId, ...extraParams }, timeoutMs);
       if (!resp || resp.error) return null;
       await Promise.race([stream, new Promise((r) => setTimeout(r, 5_000))]);
       return this.dead ? null : nodes;
@@ -211,15 +217,20 @@ class MtpSession {
     }
   }
 
-  private request(method: string, params: Record<string, unknown>): Promise<RpcMessage | null> {
+  private request(
+    method: string,
+    params: Record<string, unknown>,
+    timeoutMs = REQUEST_TIMEOUT_MS
+  ): Promise<RpcMessage | null> {
     if (this.dead || !this.sock) return Promise.resolve(null);
     const id = this.nextId++;
     return new Promise<RpcMessage | null>((resolve) => {
       const t = setTimeout(() => {
         this.pending.delete(id);
-        this.kill("request timeout");
+        this.timedOutAfterMs = timeoutMs;
+        this.kill(`request timeout (${method}, ${formatSeconds(timeoutMs)})`);
         resolve(null);
-      }, REQUEST_TIMEOUT_MS);
+      }, timeoutMs);
       this.pending.set(id, (msg) => {
         clearTimeout(t);
         resolve(msg);
@@ -361,6 +372,21 @@ export class MtpSessionRunner {
     const outcomes = await s.run(picked, signal);
     if (outcomes === null) {
       this.drop(dll);
+      if (s.timedOutAfterMs !== undefined && !signal?.aborted) {
+        // A hung test: the exec fallback would only hang again for as long.
+        return {
+          ok: false,
+          outcomes: [],
+          output: "",
+          gap: {
+            kind: "timeout",
+            target: path.basename(dll),
+            detail:
+              `the warm Testing.Platform session running ${path.basename(dll)} ran longer than the ` +
+              `${formatSeconds(s.timedOutAfterMs)} test-run timeout (IMPACT_TEST_TIMEOUT) and was killed`,
+          },
+        };
+      }
       return null;
     }
     // A whole-project run whose results name no class (NUnit's nodes carry
