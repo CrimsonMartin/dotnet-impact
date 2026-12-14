@@ -291,7 +291,7 @@ function solution(projects: string[]): string {
 
 /** Write the fixture repository (committed, one commit) and return its root. */
 export function scaffoldCaptureRepo(c: CaptureCombo, tfms: string[], root?: string): string {
-  root ??= fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), `impact-capture-${c.framework}-${c.host}-`)));
+  root ??= fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), `impact-capture-${c.framework}-${c.host}-`)));
   const files: Record<string, string> = {
     ...CAPTURE_DATA,
     "src/Lib/Lib.csproj": `<Project Sdk="Microsoft.NET.Sdk">

@@ -32,7 +32,7 @@ async function scenario(combo: CaptureCombo, forceFail = false) {
   const t = tfm();
   if (!dotnetOrNull() || !t) return;
   const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "impact-capture-cache-"));
-  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), `impact-capture-${combo.framework}-`)));
+  const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), `impact-capture-${combo.framework}-`)));
   try {
     const r = await runCaptureScenario(combo, [t], { cacheDir, root, forceFail, log: (m) => console.log(m) });
     assert.equal(r.outcome, forceFail ? "unsupported" : "narrowing", r.detail);

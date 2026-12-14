@@ -55,6 +55,25 @@ function oneJson(r: CliResult): RunReport {
   return JSON.parse(lines[lines.length - 1]);
 }
 
+/** What the capture files say, for a failure message: status lines and a sample of records. */
+function captureDump(cacheDir: string): string {
+  const dir = path.join(cacheDir, "capture");
+  let names: string[] = [];
+  try {
+    names = fs.readdirSync(dir);
+  } catch (e) {
+    return `no capture directory (${String(e)})`;
+  }
+  const out: string[] = [`${names.length} file(s) in ${dir}`];
+  for (const n of names.slice(0, 8)) {
+    const lines = fs.readFileSync(path.join(dir, n), "utf8").split("\n");
+    out.push(`${n}: ${lines.length} line(s)`);
+    out.push(...lines.filter((l) => /"k":"(h|p|fw|fail)"/.test(l)).slice(0, 6));
+    out.push(...lines.filter((l) => /rows|"k":"d"/.test(l)).slice(0, 6));
+  }
+  return out.join("\n").slice(0, 6000);
+}
+
 const tick = (ms = 30) => new Promise((r) => setTimeout(r, ms));
 
 /**
@@ -122,11 +141,21 @@ export async function runCaptureScenario(
   // Read the store as the CLI left it (the test process shares IMPACT_CACHE_DIR).
   const saved = process.env.IMPACT_CACHE_DIR;
   process.env.IMPACT_CACHE_DIR = opts.cacheDir;
+  // The CLI names the cache after the root git reports (on Windows the
+  // long form of an 8.3 temp path): find the one that holds the store.
+  let cacheDir = cacheDirFor(root);
+  try {
+    for (const n of fs.readdirSync(opts.cacheDir)) {
+      if (fs.existsSync(path.join(opts.cacheDir, n, FILE_EDGES_FILE))) cacheDir = path.join(opts.cacheDir, n);
+    }
+  } catch {
+    /* keep the computed one */
+  }
   let store: FileEdgesData;
   try {
-    store = JSON.parse(fs.readFileSync(path.join(cacheDirFor(root), FILE_EDGES_FILE), "utf8"));
+    store = JSON.parse(fs.readFileSync(path.join(cacheDir, FILE_EDGES_FILE), "utf8"));
   } catch (e) {
-    throw new Error(`no ${FILE_EDGES_FILE} after build-map --capture: ${String(e)}\n${map.stderr.slice(-4000)}`);
+    throw new Error(`no ${FILE_EDGES_FILE} after build-map --capture: ${String(e)}\n${map.stderr.slice(-4000)}\n--- capture files ---\n${captureDump(cacheDir)}`);
   } finally {
     if (saved === undefined) delete process.env.IMPACT_CACHE_DIR;
     else process.env.IMPACT_CACHE_DIR = saved;
@@ -156,7 +185,7 @@ export async function runCaptureScenario(
   try {
     return await narrowingSteps();
   } catch (e) {
-    if (e instanceof Error) e.message += `\n--- stderr of the last run ---\n${lastStderr.slice(-3000)}`;
+    if (e instanceof Error) e.message += `\n--- stderr of the last run ---\n${lastStderr.slice(-3000)}\n--- capture files ---\n${captureDump(cacheDir)}`;
     throw e;
   } finally {
     if (daemon) await cli(root, ["serve", "--stop"], runEnv);

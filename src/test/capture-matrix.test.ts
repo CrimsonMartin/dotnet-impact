@@ -50,7 +50,7 @@ test("file capture matrix", { skip: !which, timeout: 4 * 60 * 60_000 }, async ()
         if (!job) return;
         const t0 = Date.now();
         const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "impact-cm-cache-"));
-        const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), `impact-cm-${job.c.framework}-${job.c.host}-`)));
+        const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), `impact-cm-${job.c.framework}-${job.c.host}-`)));
         const cell: Cell = { os: osName, framework: job.c.framework, host: job.c.host, tfm: job.tfm, outcome: "failed", detail: "", seconds: 0 };
         try {
           const r = await runCaptureScenario(job.c, [job.tfm], {
