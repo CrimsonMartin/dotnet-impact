@@ -50,7 +50,8 @@ test("file capture matrix", { skip: !which, timeout: 4 * 60 * 60_000 }, async ()
         const job = jobs[next++];
         if (!job) return;
         const t0 = Date.now();
-        const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), "impact-cm-cache-"));
+        // Real path: on macOS the temp dir is under /var, a symlink to /private/var.
+        const cacheDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "impact-cm-cache-")));
         const root = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), `impact-cm-${job.c.framework}-${job.c.host}-`)));
         const cell: Cell = { os: osName, framework: job.c.framework, host: job.c.host, tfm: job.tfm, outcome: "failed", detail: "", seconds: 0 };
         try {
