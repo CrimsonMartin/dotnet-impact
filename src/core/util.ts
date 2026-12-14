@@ -171,10 +171,21 @@ export function exec(
         resolve({ code, stdout: stdout ?? "", stderr: errText });
       }
     );
+    let exited = false;
+    child.once("exit", () => (exited = true));
     if (timeoutMs > 0) {
       timer = setTimeout(() => {
-        timedOut = true;
-        killTree(child.pid);
+        // The callback waits for stdout/stderr to close: a process that
+        // exited but left a background child holding them (`dotnet-coverage
+        // collect --background`) would keep it waiting for good. Close them,
+        // as execFile's own timeout does; only a process still running when
+        // the limit hit counts as timed out.
+        if (!exited) {
+          timedOut = true;
+          killTree(child.pid);
+        }
+        child.stdout?.destroy();
+        child.stderr?.destroy();
       }, timeoutMs);
     }
   });

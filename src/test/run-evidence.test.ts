@@ -192,6 +192,21 @@ test("exec: a command that exits 0 when killed on its timeout reports timedOut, 
     };
     while (alive() && Date.now() - t1 < 5000) await new Promise((res) => setTimeout(res, 50));
     assert.equal(alive(), false, "the grandchild is killed with the tree");
+    // A command that exits at once but leaves a background child holding its
+    // output (dotnet-coverage collect --background): the call returns at the
+    // limit with the command's own exit code, not a timeout, and the
+    // background child is left alone.
+    const bgFile = path.join(dir, "bg.pid");
+    const bg = await exec("sh", ["-c", `sleep 60 & echo $! > '${bgFile}'; exit 0`], dir, 700);
+    assert.equal(bg.code, 0);
+    assert.equal(bg.timedOut, undefined);
+    const bgPid = Number(fs.readFileSync(bgFile, "utf8"));
+    try {
+      process.kill(bgPid, 0);
+      process.kill(bgPid, "SIGKILL");
+    } catch {
+      assert.fail("the background child of an exited command must not be killed");
+    }
     const ok = await exec("sh", ["-c", "exit 0"], dir, 5000);
     assert.equal(ok.timedOut, undefined);
     assert.equal(ok.code, 0);
