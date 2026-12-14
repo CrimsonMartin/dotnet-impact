@@ -107,6 +107,22 @@ function cleanup(root: string, parentToo = false): void {
   fs.rmSync(parentToo ? path.dirname(root) : root, { recursive: true, force: true });
 }
 
+/**
+ * A directory holding a `dotnet` that waits `seconds` before it becomes the
+ * real one (POSIX). Kept outside the repository's working tree.
+ */
+function slowDotnetDir(root: string, seconds: number): string {
+  const found = dotnetOrNull();
+  const real = found === "dotnet" ? execFileSync("sh", ["-c", "command -v dotnet"], { encoding: "utf8" }).trim() : found!;
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "impact-slow-dotnet-"));
+  slowDotnetDirs.set(root, dir);
+  const shim = path.join(dir, "dotnet");
+  fs.writeFileSync(shim, `#!/bin/sh\nsleep ${seconds}\nexec '${real.replace(/'/g, "'\\''")}' "$@"\n`);
+  fs.chmodSync(shim, 0o755);
+  return dir;
+}
+const slowDotnetDirs = new Map<string, string>();
+
 const SUPPORT = "src/Core/Support.cs";
 function editSupport(root: string, n: number, boom = false): void {
   const file = path.join(root, SUPPORT);
@@ -372,11 +388,17 @@ test(
     const root = scaffoldRepo();
     try {
       editSupport(root, 2);
-      const cut = await cli(root, ["run", "--strict", "--format", "json", "--no-daemon", "--timeout", "4", SUPPORT]);
+      // With a warm build server the whole map build of this fixture can end
+      // within a few seconds, and a timeout that lands after it reports the
+      // run, not the map build. A dotnet that starts late keeps the first
+      // build step in flight when the budget runs out.
+      const cut = await cli(root, ["run", "--strict", "--format", "json", "--no-daemon", "--timeout", "4", SUPPORT], {
+        PATH: `${slowDotnetDir(root, 8)}${path.delimiter}${process.env.PATH ?? ""}`,
+      });
       const c = oneJson(cut);
       assert.equal(c.status, "not-verified", JSON.stringify(c));
       assert.equal(c.reason, "timeout");
-      assert.match(c.detail ?? "", /impact map build/);
+      assert.match(c.detail ?? "", /impact map build/, cut.stderr.slice(-3000));
       assert.equal(cut.code, 3);
       assert.ok(cut.ms < (4 + 45 + 15) * 1000, `ended within the timeout + 45 s grace (${cut.ms} ms)`);
       assert.match(cut.stderr, /building it once/, "the map build was announced on stderr");
@@ -400,6 +422,8 @@ test(
       assert.equal(fx.status, "passed", `${JSON.stringify(fx)}\n${fixed.stderr.slice(-3000)}`);
       assert.equal(fixed.code, 0);
     } finally {
+      const shim = slowDotnetDirs.get(root);
+      if (shim) fs.rmSync(shim, { recursive: true, force: true });
       cleanup(root);
     }
   }
