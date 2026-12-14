@@ -804,12 +804,16 @@ export function runVerdict(r: RunVerdictInput): RunVerdict {
     };
   }
   if (unverified.length > 0) {
+    // What the test runner itself said (a filter that matched nothing, a
+    // test host that failed to start) is the only lead there is.
+    const said = r.output.trim().split(/\r?\n/).slice(-12).join("\n").trim();
     return {
       status: "not-verified",
       reason: "no-results",
       detail: truncateMessage(
         `${unverified.join("; ")}. The tests may not have run (a test host that died or was killed, ` +
-          "a class renamed since the impact map was built: `impact build-map --refresh`)",
+          "a class renamed since the impact map was built: `impact build-map --refresh`)" +
+          (said ? `\nLast test runner output:\n${said}` : ""),
         2000
       ),
     };
