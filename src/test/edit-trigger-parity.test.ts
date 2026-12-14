@@ -4,7 +4,9 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 import { claudeCodeHook, HookRunReport, RunImpact } from "../core/cliHook";
-import { BUILD_SETTINGS_NAMES, cachedEditFilterDeps, EDIT_EXTENSIONS, EDIT_WATCH_GLOB, editTarget, shouldRunFor } from "../core/editKinds";
+import { cachedEditFilterDeps, EDIT_WATCH_GLOB, editKind, editTarget, shouldRunFor } from "../core/editKinds";
+import { buildProjectGraph, ITEM_INDEX_FILE, projectsForInput } from "../core/projects";
+import { cacheDirFor } from "../core/util";
 import { ExternalChangeBatcher, startupTriggers } from "../core/externalWatch";
 import { PiImpactSession } from "../core/piImpact";
 
@@ -30,9 +32,20 @@ function fixture(): { base: string; root: string } {
     ".git/HEAD": "ref: refs/heads/main\n",
     "Shop.sln": "",
     "Directory.Build.props": "<Project />",
+    // The fixture folder exists, as it does when one of its files is edited.
+    "src/Lib/Fixtures/data.txt": "1.0",
     "src/Web/Web.csproj": "<Project />",
     "src/Lib/Lib.csproj": "<Project />",
-    "tests/Lib.Tests/Lib.Tests.csproj": "<Project />",
+    // Links data from outside every project and from another project, and names its README explicitly.
+    "tests/Lib.Tests/Lib.Tests.csproj": [
+      "<Project>",
+      "  <ItemGroup>",
+      '    <None Include="..\\..\\shared\\**" CopyToOutputDirectory="PreserveNewest" />',
+      '    <Content Include="$(MSBuildThisFileDirectory)..\\..\\src\\Web\\Templates\\mail.html" Link="mail.html" />',
+      '    <None Update="README.md" CopyToOutputDirectory="Always" />',
+      "  </ItemGroup>",
+      "</Project>",
+    ].join("\n"),
   };
   for (const [rel, text] of Object.entries(files)) {
     fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true });
@@ -101,11 +114,33 @@ const TABLE: Array<[string, boolean, string]> = [
   [".claude/settings.json", false, "agent settings"],
   [".github/workflows/x.json", false, "CI settings"],
   ["src/Web/.config/dotnet-tools.json", false, "tool manifest"],
-  // other kinds
-  ["README.md", false, "markdown"],
-  ["src/Lib/Fixtures/data.txt", false, "text fixture"],
-  ["src/Web/wwwroot/site.js", false, "script"],
-  ["src/Lib/Script.csx", false, "C# script"],
+  // any other extension in a project: tests read data copied to their output, or by relative path
+  ["src/Lib/Fixtures/data.txt", true, "text fixture"],
+  ["src/Lib/Fixtures/logo.pdf", true, "binary fixture"],
+  ["src/Lib/Fixtures/rates.csv", true, "csv fixture"],
+  ["src/Web/wwwroot/site.js", true, "script in a web project"],
+  ["src/Lib/Script.csx", true, "C# script in a project"],
+  ["tests/Lib.Tests/Data/input.bin", true, "data file of a test project"],
+  // obvious non-inputs, unless a project item names them
+  ["README.md", false, "markdown at the repository root"],
+  ["src/Lib/README.md", false, "documentation at a project root"],
+  ["src/Lib/LICENSE", false, "license"],
+  ["src/Lib/CHANGELOG.md", false, "changelog"],
+  ["src/Lib/Fixtures/readme.md", true, "a documentation name below the project root is data (a fixture)"],
+  ["src/Lib/Fixtures/LICENSE.txt", true, "a documentation name below the project root is data"],
+  ["src/Lib/Fixtures/.gitignore", false, "dot files anywhere"],
+  ["src/Lib/.gitignore", false, "VCS file"],
+  ["src/Lib/.gitkeep", false, "VCS placeholder"],
+  ["src/Lib/Cart.cs.swp", false, "editor swap file"],
+  ["src/Lib/Cart.cs~", false, "editor backup"],
+  ["tests/Lib.Tests/README.md", true, "documentation an item names (None Update, copied to the output)"],
+  // linked into a project from elsewhere
+  ["shared/config.json", true, "outside every project, linked by a glob"],
+  ["shared/deep/table.dat", true, "outside every project, linked by a glob (deeper)"],
+  ["src/Web/Templates/mail.html", true, "in another project, linked by $(MSBuildThisFileDirectory)"],
+  ["sharedother/config.json", false, "outside every project, linked by nothing"],
+  ["docs/notes.txt", false, "data outside every project that no item names"],
+  ["shared/bin/x.json", false, "build output under a linked folder"],
 ];
 
 test("hook, pi and the editor's save, watcher and startup paths make the same decision for every sample path", async () => {
@@ -127,6 +162,7 @@ test("hook, pi and the editor's save, watcher and startup paths make the same de
     });
     // The extension's save handler: shouldRunFor with cached lookups.
     const editorDeps = cachedEditFilterDeps({}, 5000);
+    const graph = buildProjectGraph(root);
 
     const all = [
       ...TABLE.map(([rel, want, why]) => [path.join(root, rel), want, why] as const),
@@ -148,6 +184,11 @@ test("hook, pi and the editor's save, watcher and startup paths make the same de
         editorWatcher: watcher.noteChange(abs) === "queued",
         editorStartup: isInsideRoot(abs, root) && startupTriggers(root, [path.relative(root, abs)]).length === 1,
       };
+      // The runner's own fallback agrees on every non-code file: it runs a
+      // project for exactly the files the entry points start a run for.
+      if (isInsideRoot(abs, root) && editKind(abs) === "content") {
+        (verdicts as Record<string, boolean>).runner = projectsForInput(graph, abs).length > 0;
+      }
       for (const [entry, got] of Object.entries(verdicts)) assert.equal(got, want, `${entry}: ${label}`);
       if (want) {
         queued.push(abs);
@@ -166,16 +207,34 @@ function isInsideRoot(abs: string, root: string): boolean {
   return !rel.startsWith("..") && !path.isAbsolute(rel);
 }
 
-test("the editor's watcher glob covers exactly the kinds the decision accepts", () => {
-  assert.equal(EDIT_WATCH_GLOB, `**/*.{${[...EDIT_EXTENSIONS, ".rsp", ".editorconfig", ".globalconfig"].map((e) => e.slice(1)).join(",")}}`);
-  const exts = ["cs", "csproj", "props", "targets", "sln", "slnx", "razor", "cshtml", "resx", "config", "json", "xml"];
-  // Build settings names: `*.editorconfig` matches `.editorconfig` (`*` matches the empty name).
-  for (const ext of [...exts, "rsp", "editorconfig", "globalconfig"]) {
-    assert.ok(EDIT_WATCH_GLOB.includes(`,${ext},`) || EDIT_WATCH_GLOB.includes(`{${ext},`) || EDIT_WATCH_GLOB.includes(`,${ext}}`), ext);
-  }
-  for (const name of BUILD_SETTINGS_NAMES) {
-    const ext = name.slice(name.lastIndexOf(".") + 1).toLowerCase();
-    assert.ok(EDIT_WATCH_GLOB.toLowerCase().match(new RegExp(`[{,]${ext}[,}]`)), name);
+test("the editor's watcher glob covers every file: project inputs have any extension", () => {
+  // The decision (shouldRunFor) drops build output, dot directories and
+  // non-inputs; an extension list in the glob would hide data files from it.
+  assert.equal(EDIT_WATCH_GLOB, "**/*");
+});
+
+test("the entry points read the item index the last run wrote, and scan the projects without one", () => {
+  const { base, root } = fixture();
+  const indexFile = path.join(cacheDirFor(root), ITEM_INDEX_FILE);
+  try {
+    const linked = path.join(root, "vendor", "fixtures", "big.json");
+    // No index yet: the scan finds no item linking vendor/.
+    assert.equal(shouldRunFor(linked), false);
+    // A run's index (written with every project scan) says a project links it.
+    const escaped = root.split(path.sep).join("/").replace(/[.*+?^$()|[\]\\{}]/g, "\\$&");
+    const re = "^" + escaped + "/vendor/.*$";
+    fs.mkdirSync(path.dirname(indexFile), { recursive: true });
+    fs.writeFileSync(indexFile, JSON.stringify({ v: 1, patterns: [{ re, resolved: true }] }));
+    assert.equal(shouldRunFor(linked), true);
+    assert.equal(shouldRunFor(path.join(root, "vendor", "README.md")), true, "a resolved item names even a non-input name");
+    // An unresolved pattern matches anything, but never a non-input name or build output.
+    fs.writeFileSync(indexFile, JSON.stringify({ v: 1, patterns: [{ re: "^.*$", resolved: false }] }));
+    assert.equal(shouldRunFor(path.join(root, "anywhere", "x.dat")), true);
+    assert.equal(shouldRunFor(path.join(root, "anywhere", "README.md")), false);
+    assert.equal(shouldRunFor(path.join(root, "anywhere", "bin", "x.dat")), false);
+  } finally {
+    fs.rmSync(cacheDirFor(root), { recursive: true, force: true });
+    fs.rmSync(base, { recursive: true, force: true });
   }
 });
 

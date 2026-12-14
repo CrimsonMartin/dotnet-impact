@@ -5,7 +5,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 import { claudeCodeHook, editedFile, hookOutputFor, HookRunReport, isRelevantFile, parseReport, RunImpact, shouldRunFor } from "../core/cliHook";
-import { editKind, FALLBACK_FILE_RE } from "../core/editKinds";
+import { editKind } from "../core/editKinds";
+import { inputClass } from "../core/inputs";
 
 /**
  * `impact hook claude-code`: the PostToolUse payload in, Claude Code's hook
@@ -46,29 +47,37 @@ const report = (r: Partial<HookRunReport>): HookRunReport => ({
   ...r,
 });
 
-test("C# sources, MSBuild and solution files, and project content are the file kinds that trigger a run", () => {
+test("C# sources, MSBuild and solution files are code; any other file is content, judged by place and project items", () => {
   for (const f of ["/r/A.cs", "/r/a.CS", "/r/P.csproj", "/r/Directory.Build.props", "/r/x.targets", "/r/S.sln", "/r/S.slnx"]) {
     assert.ok(isRelevantFile(f), f);
     assert.equal(editKind(f), "code", f);
   }
-  for (const f of ["/r/appsettings.json", "/r/App.config", "/r/Strings.resx", "/r/data.XML", "/r/Index.razor", "/r/Views/Home.cshtml"]) {
+  // Any extension: a test can read any file its project copies to the output.
+  for (const f of ["/r/appsettings.json", "/r/App.config", "/r/Strings.resx", "/r/data.XML", "/r/Index.razor", "/r/Views/Home.cshtml", "/r/rates.txt", "/r/logo.pdf", "/r/x.ts", "/r/Dockerfile"]) {
     assert.ok(isRelevantFile(f), f);
     assert.equal(editKind(f), "content", f);
   }
-  for (const f of ["/r/README.md", "/r/x.ts", "/r/Dockerfile", "/r/a.csx", "/r/package.json", "/r/package-lock.json", "/r/tsconfig.app.json"]) {
-    assert.ok(!isRelevantFile(f), f);
-  }
+  // Non-input names pass the name check (a project's item may name them);
+  // the decision drops them unless one does (see shouldRunFor below).
+  for (const f of ["/r/README.md", "/r/package.json", "/r/.gitignore"]) assert.equal(editKind(f), "content", f);
+  assert.equal(editKind("/r/src/bin/x.txt", "/r"), undefined, "build output never");
   assert.equal(editedFile(JSON.parse(payload("/r/A.cs"))), "/r/A.cs");
   assert.equal(editedFile({ tool_name: "Bash", tool_input: { command: "ls" } }), undefined);
   assert.equal(editedFile(null), undefined);
 });
 
-test("the hook reacts to every kind the runner's project fallback handles (one shared list)", () => {
-  for (const ext of ["cs", "csproj", "props", "targets", "config", "resx", "json", "xml", "razor", "cshtml"]) {
-    assert.ok(FALLBACK_FILE_RE.test(`/r/src/Lib/x.${ext}`), ext);
+test("the hook reacts to every kind the runner's project fallback handles (one shared rule, inputs.ts)", () => {
+  for (const ext of ["cs", "csproj", "props", "targets", "config", "resx", "json", "xml", "razor", "cshtml", "txt", "pdf", "png", "dat", "sql"]) {
+    assert.equal(inputClass(["src", "Lib"], `x.${ext}`), "input", ext);
     assert.ok(isRelevantFile(`/r/src/Lib/x.${ext}`), ext);
   }
-  assert.ok(!FALLBACK_FILE_RE.test("/r/S.sln"), "solutions are not a fallback input; the hook still runs for them");
+  for (const name of ["README.md", "LICENSE", "CHANGELOG.md", ".gitignore", "package.json", "x.swp"]) {
+    assert.equal(inputClass(["src", "Lib"], name, true), "listed-only", `${name} at a project root`);
+  }
+  assert.equal(inputClass(["src", "Lib", "Fixtures"], "readme.md", false), "input", "documentation names deeper down may be data");
+  assert.equal(inputClass(["src", "Lib", "Fixtures"], ".gitignore", false), "listed-only");
+  assert.equal(inputClass(["src", "Lib", ".vscode"], "launch.json"), "listed-only");
+  assert.equal(inputClass(["src", "Lib", "obj"], "x.cs"), "never");
 });
 
 test("project content runs only inside a .NET project; code under a project or solution; build output, node_modules and dot dirs never", () => {
@@ -89,6 +98,11 @@ test("project content runs only inside a .NET project; code under a project or s
   assert.ok(!shouldRunFor("/r/src/Web/obj/project.assets.json", deps));
   assert.ok(!shouldRunFor("/r/src/.claude/settings.json", deps), "dot directories");
   assert.ok(!shouldRunFor("/r/src/Web/.vscode/launch.json", deps));
+  assert.ok(shouldRunFor("/r/src/Web/Data/rates.txt", deps), "data file of any extension in a project");
+  assert.ok(shouldRunFor("/r/src/Web/Data/logo.pdf", deps));
+  assert.ok(!shouldRunFor("/r/src/Web/README.md", deps), "documentation no item names");
+  assert.ok(!shouldRunFor("/r/src/Web/.gitignore", deps));
+  assert.ok(!shouldRunFor("/r/docs/notes.txt", deps), "data outside every project that no item names");
   assert.ok(!shouldRunFor("/r/web/site.cs", deps), "code outside every .NET project and solution");
   assert.ok(!shouldRunFor("/elsewhere/A.cs", deps), "code outside a repository");
   assert.ok(!shouldRunFor("/r/src/obj/Gen.cs", deps), "build output");

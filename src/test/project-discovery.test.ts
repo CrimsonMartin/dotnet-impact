@@ -236,18 +236,24 @@ test("sourceFingerprints: skips bin and obj directories", () => {
   }
 });
 
-test("sourceFingerprints: skips non-source file extensions", () => {
+test("sourceFingerprints: any extension counts (data files); documentation at the root, dot files and editor leftovers do not", () => {
   const root = scaffoldDir();
   try {
     fs.mkdirSync(path.join(root, "src"), { recursive: true });
     fs.writeFileSync(path.join(root, "src", "A.cs"), "content");
     fs.writeFileSync(path.join(root, "src", "A.exe"), "binary");
-    fs.writeFileSync(path.join(root, "src", "A.log"), "log");
+    fs.writeFileSync(path.join(root, "src", "logo.pdf"), "%PDF");
+    fs.writeFileSync(path.join(root, "src", "README.md"), "docs");
+    fs.writeFileSync(path.join(root, "src", ".gitignore"), "bin/");
+    fs.writeFileSync(path.join(root, "src", "A.cs.swp"), "swap");
     const fps = new Map<string, string>();
     sourceFingerprints(root, path.join(root, "src"), fps);
     assert.ok(fps.has("src/A.cs"), ".cs should be included");
-    assert.ok(!fps.has("src/A.exe"), ".exe should be excluded");
-    assert.ok(!fps.has("src/A.log"), ".log should be excluded");
+    assert.ok(fps.has("src/A.exe"), "a test may read any file its project copies to the output");
+    assert.ok(fps.has("src/logo.pdf"));
+    assert.ok(!fps.has("src/README.md"), "documentation at the project root");
+    assert.ok(!fps.has("src/.gitignore"), "dot file");
+    assert.ok(!fps.has("src/A.cs.swp"), "editor leftover");
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

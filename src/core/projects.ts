@@ -1,6 +1,8 @@
 import * as crypto from "crypto";
 import * as fs from "fs";
 import * as path from "path";
+import { BUILD_SETTINGS_NAMES, IGNORED_DIRS, inputClass, inputClassUnder, isBuildSettingsFile } from "./inputs";
+import { expandItemPattern, ItemPattern, matchesItem, parseProperties, resolveItemPatterns } from "./items";
 
 export interface ProjectInfo {
   /** Absolute path to the .csproj (within whichever tree it was scanned from). */
@@ -35,6 +37,15 @@ export interface ProjectInfo {
   buildInputs?: string[];
   /** Files the csproj imports (`<Import Project="..."/>`) by a resolvable path, absolute; existing or not. */
   imports?: string[];
+  /**
+   * The project's `Include`/`Update` item patterns from its csproj and the
+   * MSBuild files it imports, resolved statically (items.ts): which files
+   * outside its directory it pulls in (links, globs) and which files it
+   * names explicitly. Files a resolved include matches outside the project
+   * directory are also in buildInputs, so an edit to one rebuilds the
+   * project and refreshes its output copy. See projectsForInput.
+   */
+  items?: ItemPattern[];
 }
 
 export interface ProjectGraph {
@@ -51,7 +62,8 @@ export interface ProjectGraph {
   importedBy?: Map<string, { file: string; importers: string[] }>;
 }
 
-const SKIP_DIRS = new Set(["bin", "obj", "node_modules", ".git", ".vs", ".impact", "packages"]);
+/** Never scanned or stamped: inputs.ts IGNORED_DIRS. */
+const SKIP_DIRS = IGNORED_DIRS;
 
 /**
  * A subdirectory with its own `.git` entry (a directory for a nested clone, a
@@ -66,7 +78,7 @@ function isNestedRepo(dir: string): boolean {
   return fs.existsSync(path.join(dir, ".git"));
 }
 
-function findCsprojFiles(root: string, buildFiles: string[] = []): string[] {
+function findCsprojFiles(root: string, buildFiles: string[] = [], solutions: string[] = []): string[] {
   const out: string[] = [];
   const walk = (dir: string) => {
     let entries: fs.Dirent[];
@@ -83,6 +95,8 @@ function findCsprojFiles(root: string, buildFiles: string[] = []): string[] {
         out.push(path.join(dir, e.name));
       } else if (isBuildSettingsFile(e.name) || MSBUILD_FILE_RE.test(e.name)) {
         buildFiles.push(path.join(dir, e.name));
+      } else if (/\.(sln|slnx)$/i.test(e.name)) {
+        solutions.push(path.join(dir, e.name));
       }
     }
   };
@@ -90,32 +104,10 @@ function findCsprojFiles(root: string, buildFiles: string[] = []): string[] {
   return out;
 }
 
-/**
- * Files MSBuild, the SDK or NuGet pick up by name from a project's directory
- * or any directory above it, without a project importing them:
- * Directory.Build.props/.targets (imported by Microsoft.Common.props/
- * .targets), Directory.Build.rsp (msbuild switches), Directory.Packages.props
- * (central package versions), global.json (SDK and MSBuild SDK versions, test
- * runner), nuget.config (package sources), .editorconfig/.globalconfig
- * (analyzer options and severities: an error severity fails the build). The
- * edit filter (editKinds.ts) uses this same list.
- */
-export const BUILD_SETTINGS_NAMES = [
-  "Directory.Build.props",
-  "Directory.Build.targets",
-  "Directory.Build.rsp",
-  "Directory.Packages.props",
-  "global.json",
-  "nuget.config",
-  ".editorconfig",
-  ".globalconfig",
-];
-const BUILD_SETTINGS_LOWER = new Set(BUILD_SETTINGS_NAMES.map((n) => n.toLowerCase()));
-
-/** Whether a file (path or name) is a build settings file (BUILD_SETTINGS_NAMES, any case). */
-export function isBuildSettingsFile(file: string): boolean {
-  return BUILD_SETTINGS_LOWER.has(path.basename(file).toLowerCase());
-}
+// The build settings names (Directory.Build.props, global.json, ...) live
+// with the rest of the file-name rules in inputs.ts; re-exported here for
+// the modules that import them from the project graph.
+export { BUILD_SETTINGS_NAMES, isBuildSettingsFile };
 
 const MSBUILD_FILE_RE = /\.(props|targets)$/i;
 const IMPORT_RE = /<Import\s[^>]*>/gi;
@@ -174,13 +166,16 @@ function norm(p: string): string {
 export function buildProjectGraph(root: string): ProjectGraph {
   const projects = new Map<string, ProjectInfo>();
   const candidates: string[] = [];
-  for (const csproj of findCsprojFiles(root, candidates)) {
+  const solutions: string[] = [];
+  const contents = new Map<string, string>();
+  for (const csproj of findCsprojFiles(root, candidates, solutions)) {
     let content = "";
     try {
       content = fs.readFileSync(csproj, "utf8");
     } catch {
       continue;
     }
+    contents.set(norm(csproj), content);
     const refs: string[] = [];
     for (const m of content.matchAll(PROJECT_REF_RE)) {
       const rel = m[1].split("\\").join(path.sep).split("/").join(path.sep);
@@ -209,8 +204,53 @@ export function buildProjectGraph(root: string): ProjectGraph {
     }
   }
   const graph: ProjectGraph = { root, projects, referencedBy };
-  attachBuildInputs(graph, candidates);
+  attachBuildInputs(graph, candidates, contents);
+  attachItems(graph, contents, [...new Set(solutions.map((f) => path.dirname(f)))]);
   return graph;
+}
+
+/** Content of an MSBuild file, read once per scan. */
+function readMemo(contents: Map<string, string>, file: string): string | undefined {
+  const k = norm(file);
+  if (contents.has(k)) return contents.get(k);
+  let text: string | undefined;
+  try {
+    text = fs.readFileSync(file, "utf8");
+  } catch {
+    text = undefined;
+  }
+  if (text !== undefined) contents.set(k, text);
+  return text;
+}
+
+/**
+ * Resolve every project's item patterns (ProjectInfo.items) from its csproj
+ * and the MSBuild files it imports or picks up (its imports and the shared
+ * .props/.targets in buildInputs), and add the files its resolved includes
+ * match outside its own directory to its buildInputs.
+ */
+function attachItems(graph: ProjectGraph, contents: Map<string, string>, solutionDirs: string[]): void {
+  const walks = new Map<string, string[]>();
+  for (const p of graph.projects.values()) {
+    const seen = new Set<string>();
+    const sources: Array<{ file: string; content: string }> = [];
+    for (const f of [p.csproj, ...(p.imports ?? []), ...(p.buildInputs ?? [])]) {
+      if ((f !== p.csproj && !MSBUILD_FILE_RE.test(f)) || seen.has(norm(f))) continue;
+      seen.add(norm(f));
+      const content = readMemo(contents, f);
+      if (content !== undefined) sources.push({ file: f, content });
+    }
+    const props = new Map<string, Array<{ value: string; dir: string }>>();
+    for (const src of sources) parseProperties(src.file, src.content, props);
+    const items = resolveItemPatterns(sources, { projectDir: p.dir, projectFile: p.csproj, solutionDirs, props });
+    p.items = items;
+    if (items.length === 0) continue;
+    const inputs = new Map((p.buildInputs ?? []).map((f) => [norm(f), f] as const));
+    for (const it of items) {
+      for (const f of expandItemPattern(it, p.dir, walks)) inputs.set(norm(f), f);
+    }
+    p.buildInputs = [...inputs.values()].sort();
+  }
 }
 
 /**
@@ -218,7 +258,7 @@ export function buildProjectGraph(root: string): ProjectGraph {
  * from the files the scan found: build settings files anywhere, .props/
  * .targets outside every project, plus what those and the csproj files import.
  */
-function attachBuildInputs(graph: ProjectGraph, candidates: string[]): void {
+function attachBuildInputs(graph: ProjectGraph, candidates: string[], contents: Map<string, string> = new Map()): void {
   const buildFiles = candidates.filter((f) => isBuildSettingsFile(f) || !projectForFile(graph, f));
   graph.buildFiles = buildFiles;
   // Imports of the shared files themselves (a Directory.Build.props pulling
@@ -226,12 +266,8 @@ function attachBuildInputs(graph: ProjectGraph, candidates: string[]): void {
   const importedBy = new Map<string, { file: string; importers: string[] }>();
   for (const f of buildFiles) {
     if (!MSBUILD_FILE_RE.test(f)) continue;
-    let content = "";
-    try {
-      content = fs.readFileSync(f, "utf8");
-    } catch {
-      continue;
-    }
+    const content = readMemo(contents, f);
+    if (content === undefined) continue;
     for (const imp of resolvableImports(f, content)) {
       const k = norm(imp);
       if (!importedBy.has(k)) importedBy.set(k, { file: imp, importers: [] });
@@ -244,7 +280,7 @@ function attachBuildInputs(graph: ProjectGraph, candidates: string[]): void {
   for (const p of graph.projects.values()) inputs.set(norm(p.csproj), new Map());
   const add = (p: ProjectInfo, f: string) => {
     // Stamped files under the project's own directory are in its own walk already.
-    if (isInside(f, p.dir) && STAMP_FILE_RE.test(path.basename(f))) return;
+    if (isInside(f, p.dir) && inputClassUnder(p.dir, f) === "input") return;
     inputs.get(norm(p.csproj))!.set(norm(f), f);
   };
   const seen = new Set<string>();
@@ -346,6 +382,7 @@ export function projectForFile(graph: ProjectGraph, file: string): ProjectInfo |
   const f = norm(file);
   let best: ProjectInfo | undefined;
   for (const p of graph.projects.values()) {
+    if (!p.dir) continue;
     const d = norm(p.dir) + path.sep;
     if (f.startsWith(d) && (!best || p.dir.length > best.dir.length)) best = p;
   }
@@ -359,28 +396,168 @@ export function affectedTestProjects(graph: ProjectGraph, file: string): Project
   return dependentTestProjects(graph, [start]);
 }
 
+/**
+ * The projects a changed non-code file is an input of (`file` absolute,
+ * existing or deleted), for the runner's project-level fallback; the edit
+ * filter (editKinds.ts editTarget) makes the same decision from the item
+ * index (writeItemIndex). Over-selects rather than under-selects:
+ *
+ * - the project whose directory contains it (nearest ancestor), whatever
+ *   its extension: an SDK-style project's default globs make every file
+ *   there an item, and a test can read any file of its source tree by a
+ *   relative path, copied to the output or not;
+ * - every project with an `Include`/`Update` item matching it (items.ts):
+ *   a file linked from another project's directory or from outside every
+ *   project (`<None Include="..\Other\Data\**" .../>`), wherever it is;
+ * - every project with an item pattern this scan could not resolve
+ *   (`$(SomeProperty)\**`): it may match.
+ *
+ * Never for files under build output, package or VCS folders (inputs.ts
+ * IGNORED_DIRS). Documentation at a project or repository root, dot files,
+ * editor leftovers, the JavaScript toolchain's json and files in dot
+ * directories (inputs.ts "listed-only")
+ * count only where a resolved item names them. An empty list: no project
+ * takes the file in (a file outside every project that no item names).
+ */
+export function projectsForInput(graph: ProjectGraph, file: string, root: string = graph.root): ProjectInfo[] {
+  // Documentation names are non-inputs at a project or repository root only.
+  const dir = norm(path.dirname(file));
+  const docsHere = dir === norm(root) || [...graph.projects.values()].some((p) => !!p.dir && norm(p.dir) === dir);
+  const cls = inputClassUnder(root, file, docsHere);
+  if (cls === "never") return [];
+  const found = new Map<string, ProjectInfo>();
+  if (cls === "input") {
+    const owner = projectForFile(graph, file);
+    if (owner) found.set(norm(owner.csproj), owner);
+  }
+  for (const p of graph.projects.values()) {
+    if (found.has(norm(p.csproj))) continue;
+    for (const it of p.items ?? []) {
+      if (!it.resolved && cls !== "input") continue;
+      if (matchesItem(it, file)) {
+        found.set(norm(p.csproj), p);
+        break;
+      }
+    }
+  }
+  return [...found.values()];
+}
+
+/**
+ * Changed project inputs that are not code (data files, content, resources)
+ * and the test projects they made run in full (AffectedSet.inputFiles).
+ */
+export interface InputFileReason {
+  /** Repo-relative path of the changed file. */
+  file: string;
+  /** Names of the test projects it put into fallbackProjects. */
+  testProjects: string[];
+}
+
+/**
+ * Why whole test projects ran for changed non-code inputs; undefined when
+ * none did. One sentence for logs and reports, as buildFilesDetail.
+ */
+export function inputFilesDetail(inputs: InputFileReason[] | undefined): string | undefined {
+  if (!inputs || inputs.length === 0) return undefined;
+  const shown =
+    inputs
+      .slice(0, 3)
+      .map((i) => `${i.file} -> ${i.testProjects.join(", ")}`)
+      .join("; ") + (inputs.length > 3 ? `; +${inputs.length - 3} more` : "");
+  return (
+    `project files without mapped tests changed (${shown}): ` +
+    "every test project that includes them, links them or references a project that does ran in full"
+  );
+}
+
+/** Why whole test projects ran (shared MSBuild files, non-code inputs), as one detail line. */
+export function fallbackDetail(affected: { buildFiles?: string[]; inputFiles?: InputFileReason[] }): string | undefined {
+  const parts = [buildFilesDetail(affected.buildFiles), inputFilesDetail(affected.inputFiles)].filter((x): x is string => !!x);
+  return parts.length > 0 ? parts.join("; ") : undefined;
+}
+
+/** Item index file name in a repository's cache dir (writeItemIndex). */
+export const ITEM_INDEX_FILE = "item-index.json";
+
+/** What the edit filter needs of the project items: patterns, and whether each is resolved. */
+export interface ItemIndex {
+  v: 1;
+  patterns: Array<{ re: string; excludes?: string[]; resolved: boolean }>;
+}
+
+/**
+ * The item patterns that can take in files the edit filter would otherwise
+ * drop: every resolved pattern (it may name a file outside every project,
+ * or a listed-only name), and every unresolved one (it may match anything).
+ */
+export function itemIndexOf(graph: ProjectGraph): ItemIndex {
+  const seen = new Set<string>();
+  const patterns: ItemIndex["patterns"] = [];
+  for (const p of graph.projects.values()) {
+    for (const it of p.items ?? []) {
+      const key = `${it.re}\0${(it.excludes ?? []).join("\0")}\0${it.resolved}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      patterns.push(it.excludes ? { re: it.re, excludes: it.excludes, resolved: it.resolved } : { re: it.re, resolved: it.resolved });
+    }
+  }
+  return { v: 1, patterns };
+}
+
+/**
+ * Write the item index for the edit filter (editKinds.ts) into `cacheDir`,
+ * only when it changed. Best-effort: without it the filter scans the
+ * projects itself.
+ */
+export function writeItemIndex(cacheDir: string, graph: ProjectGraph): void {
+  try {
+    const file = path.join(cacheDir, ITEM_INDEX_FILE);
+    const text = JSON.stringify(itemIndexOf(graph));
+    let old: string | undefined;
+    try {
+      old = fs.readFileSync(file, "utf8");
+    } catch {
+      old = undefined;
+    }
+    if (old === text) return;
+    // Never creates a cache: a checkout no run has prepared has no map either.
+    if (!fs.existsSync(cacheDir)) return;
+    const tmp = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, text);
+    fs.renameSync(tmp, file);
+  } catch {
+    /* best-effort */
+  }
+}
+
 export function testProjects(graph: ProjectGraph): ProjectInfo[] {
   return [...graph.projects.values()].filter((p) => p.isTestProject);
 }
 
 /**
- * File types whose change can alter a build's output: code that compiles,
- * and content MSBuild may copy to the output directory (`None`/`Content`
- * with `CopyToOutputDirectory`) or embed. The freshness stamp is the
- * "does this project need rebuilding?" signal for the minimal build, the
- * build-skip shortcut, discovery caching, and the startup change digest —
- * so it must not be blind to content files. A fixture xml edited under a
+ * Whether a file under a project directory is stamped: the freshness stamp
+ * is the "does this project need rebuilding?" signal for the minimal build,
+ * the build-skip shortcut, discovery caching and the startup change digest,
+ * so it must cover everything MSBuild may compile, copy to the output
+ * directory (`None`/`Content` with `CopyToOutputDirectory`, default-globbed
+ * or not) or embed, whatever its extension. A fixture xml edited under a
  * `CopyToOutputDirectory` glob used to leave the stamp unchanged, the
  * project skipped its rebuild, and the test compared against the STALE
- * fixture in the build output while a direct `dotnet test` in the working
- * tree passed (#43). The list is intentionally a superset of the build-
- * relevant set in editKinds.ts (FALLBACK_FILE_RE): extra extensions cost a
- * cheap incremental no-op rebuild at worst, a missed one costs a red lie.
- * `.editorconfig`, `.globalconfig` and `.rsp` are build settings files
- * (BUILD_SETTINGS_NAMES) with no other extension to match.
+ * fixture in the build output (#43); an extension list then left .pdf and
+ * other data files out the same way. One rule with the edit filter and the
+ * runner's fallback (inputs.ts inputClass): every file but build output,
+ * dot directories (code there still counts) and non-input names, which
+ * count only where one of the project's resolved items names them. `dirs`
+ * are the directory segments relative to the project directory.
  */
-const STAMP_FILE_RE =
-  /\.(cs|csproj|props|targets|razor|cshtml|resx|config|json|xml|xsl|xsd|txt|sql|tsql|csv|md|html|htm|yml|yaml|editorconfig|globalconfig|rsp)$/i;
+function stampedFile(dirs: string[], name: string, projectDir: string, items: ItemPattern[] | undefined): boolean {
+  const cls = inputClass(dirs, name);
+  if (cls === "input") return true;
+  if (cls === "never" || !items || items.length === 0) return false;
+  const file = path.join(projectDir, ...dirs, name);
+  return items.some((it) => it.resolved && matchesItem(it, file));
+}
 
 /**
  * Freshness stamp for a project INCLUDING everything it transitively
@@ -397,7 +574,7 @@ export function transitiveSourceStamp(
   memo.set(key, ""); // cycle guard
   const info = graph.projects.get(key);
   if (!info) return "";
-  const parts = [sourceStamp(info.dir)];
+  const parts = [sourceStamp(info.dir, [], info.items)];
   for (const ref of [...info.references].sort()) {
     parts.push(transitiveSourceStamp(graph, ref, memo));
   }
@@ -412,8 +589,9 @@ export function transitiveSourceStamp(
  * path digest catches moves — dragging a file into a subfolder preserves both
  * its mtime and the count, and a stamp blind to paths kept serving the
  * pre-move FQNs from the discovery cache (#17). Discovery can be skipped
- * while the stamp holds. "Source" means STAMP_FILE_RE — code AND build
- * content, so fixture edits invalidate just like code edits (#43).
+ * while the stamp holds. "Source" means stampedFile — code AND build
+ * content of any extension, so fixture edits invalidate just like code
+ * edits (#43).
  */
 /**
  * The newest source mtime encoded in a sourceStamp(). Unparseable stamps
@@ -437,7 +615,8 @@ export function sourceFingerprints(
   root: string,
   dir: string,
   into: Map<string, string> = new Map(),
-  extra: string[] = []
+  extra: string[] = [],
+  items?: ItemPattern[]
 ): Map<string, string> {
   for (const f of extra) {
     try {
@@ -447,25 +626,28 @@ export function sourceFingerprints(
       /* not there (an import of a file that does not exist): nothing to fingerprint */
     }
   }
-  let entries: fs.Dirent[];
-  try {
-    entries = fs.readdirSync(dir, { withFileTypes: true });
-  } catch {
-    return into;
-  }
-  for (const e of entries) {
-    const p = path.join(dir, e.name);
-    if (e.isDirectory()) {
-      if (!SKIP_DIRS.has(e.name.toLowerCase()) && !isNestedRepo(p)) sourceFingerprints(root, p, into);
-    } else if (STAMP_FILE_RE.test(e.name)) {
-      try {
-        const s = fs.statSync(p);
-        into.set(path.relative(root, p).split(path.sep).join("/"), `${Math.round(s.mtimeMs)}:${s.size}`);
-      } catch {
-        /* vanished mid-walk (a build replacing outputs): skip */
+  const walk = (d: string, dirs: string[]) => {
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(d, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const e of entries) {
+      const p = path.join(d, e.name);
+      if (e.isDirectory()) {
+        if (!SKIP_DIRS.has(e.name.toLowerCase()) && !isNestedRepo(p)) walk(p, [...dirs, e.name]);
+      } else if (stampedFile(dirs, e.name, dir, items)) {
+        try {
+          const s = fs.statSync(p);
+          into.set(path.relative(root, p).split(path.sep).join("/"), `${Math.round(s.mtimeMs)}:${s.size}`);
+        } catch {
+          /* vanished mid-walk (a build replacing outputs): skip */
+        }
       }
     }
-  }
+  };
+  walk(dir, []);
   return into;
 }
 
@@ -477,15 +659,20 @@ export function sourceFingerprints(
  * being stamped (the shadow, a sibling checkout); default: the same tree.
  */
 export function projectStamp(info: ProjectInfo, tree: (p: string) => string = (p) => p): string {
-  return sourceStamp(tree(info.dir), (info.buildInputs ?? []).map(tree));
+  return sourceStamp(tree(info.dir), (info.buildInputs ?? []).map(tree), info.items, info.dir);
 }
 
 /** sourceFingerprints of a project directory plus its shared MSBuild inputs (see projectStamp). */
 export function projectFingerprints(root: string, info: ProjectInfo, into: Map<string, string> = new Map()): Map<string, string> {
-  return sourceFingerprints(root, info.dir, into, info.buildInputs ?? []);
+  return sourceFingerprints(root, info.dir, into, info.buildInputs ?? [], info.items);
 }
 
-export function sourceStamp(projectDir: string, extra: string[] = []): string {
+/**
+ * `items` (ProjectInfo.items) let explicitly named non-input names into the
+ * walk; they match paths of the scanned tree, `scannedDir` is the project
+ * directory there when `projectDir` is another tree's copy (the shadow).
+ */
+export function sourceStamp(projectDir: string, extra: string[] = [], items?: ItemPattern[], scannedDir: string = projectDir): string {
   let newest = 0;
   const rels: string[] = [];
   for (const f of extra) {
@@ -497,7 +684,7 @@ export function sourceStamp(projectDir: string, extra: string[] = []): string {
       /* not there: absent from the digest, so creating it moves the stamp */
     }
   }
-  const walk = (dir: string) => {
+  const walk = (dir: string, dirs: string[]) => {
     let entries: fs.Dirent[];
     try {
       entries = fs.readdirSync(dir, { withFileTypes: true });
@@ -507,8 +694,8 @@ export function sourceStamp(projectDir: string, extra: string[] = []): string {
     for (const e of entries) {
       if (e.isDirectory()) {
         const p = path.join(dir, e.name);
-        if (!SKIP_DIRS.has(e.name.toLowerCase()) && !isNestedRepo(p)) walk(p);
-      } else if (STAMP_FILE_RE.test(e.name)) {
+        if (!SKIP_DIRS.has(e.name.toLowerCase()) && !isNestedRepo(p)) walk(p, [...dirs, e.name]);
+      } else if (stampedFile(dirs, e.name, scannedDir, items)) {
         const p = path.join(dir, e.name);
         rels.push(path.relative(projectDir, p).split(path.sep).join("/"));
         try {
@@ -520,7 +707,7 @@ export function sourceStamp(projectDir: string, extra: string[] = []): string {
       }
     }
   };
-  walk(projectDir);
+  walk(projectDir, []);
   const digest = crypto.createHash("sha1").update(rels.sort().join("\n")).digest("hex").slice(0, 12);
   return `${rels.length}:${Math.round(newest)}:${digest}`;
 }

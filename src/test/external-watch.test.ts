@@ -172,7 +172,7 @@ test("impact's own shadow worktrees (git work trees under the cache root) never 
   assert.equal(b.noteChange(`${shadow}/.impact-runsettings.xml`), "not-source");
 });
 
-test("startup changes use the same decision: fixtures no save would run for are dropped", () => {
+test("startup changes use the same decision: data files in a project count, docs and toolchain json are dropped", () => {
   const changed = [
     "src/Lib/A.cs",
     "src/Lib/Lib.csproj",
@@ -188,5 +188,7 @@ test("startup changes use the same decision: fixtures no save would run for are 
     "src/Lib/Lib.csproj",
     "src/Web/appsettings.json",
     "src/Web/Pages/Index.cshtml",
+    "src/Lib/Fixtures/data.txt",
+    "src/Lib/schema.sql",
   ]);
 });
