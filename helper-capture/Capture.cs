@@ -92,6 +92,16 @@ public static class Capture
             Fail("capture disabled by IMPACT_CAPTURE_FORCE_FAIL (" + forced + "), simulating an unsupported runtime");
             return;
         }
+        // Only x64 is verified. On macOS arm64 (CI, .NET 8-11) tests failed
+        // with the patches in place that pass without them, so other
+        // architectures report unsupported and run whole projects.
+        // IMPACT_CAPTURE_ANY_ARCH=1 lifts this (diagnostics only).
+        if (RuntimeInformation.ProcessArchitecture != Architecture.X64 && Environment.GetEnvironmentVariable("IMPACT_CAPTURE_ANY_ARCH") != "1")
+        {
+            Fail("file capture is only supported on x64 processes, not " + RuntimeInformation.RuntimeIdentifier +
+                 " (on osx-arm64 the patches changed test results)");
+            return;
+        }
         // Someone else's detour engine already in the process (a startup hook
         // of theirs, say): never stack ours on top of it.
         foreach (var a in AppDomain.CurrentDomain.GetAssemblies())
