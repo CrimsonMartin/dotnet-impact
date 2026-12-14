@@ -389,9 +389,11 @@ export class MtpSessionRunner {
       }
       return null;
     }
-    // A whole-project run whose results name no class (NUnit's nodes carry
-    // no location) is not a pass: the exec path's exit code decides.
-    if (picked === undefined && outcomes.length === 0) return null;
+    // A run whose results name no class (NUnit's result nodes carry no
+    // location, even when its discovery nodes do) is no evidence either way:
+    // the exec path's exit code decides, for a whole-project run and for
+    // picked classes alike.
+    if (outcomes.length === 0 && (picked === undefined || picked.length > 0)) return null;
     return {
       ok: outcomes.every((o) => o.passed || o.skipped),
       outcomes,
