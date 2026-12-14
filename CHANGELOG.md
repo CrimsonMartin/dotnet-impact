@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.4
 
 - A `not-verified`/`no-results` report now ends its `detail` with the last lines the test runner printed (a filter that matched nothing, a test host that failed to start), so the cause can be read from the report.
 
