@@ -66,7 +66,7 @@ test("npm package: packs the CLI only and runs from the installed tarball", { ti
     const report = JSON.parse(packed.stdout);
     const info = Array.isArray(report) ? report[0] : Object.values(report)[0] as { files: Array<{ path: string }>; filename: string };
     const files: string[] = info.files.map((f: { path: string }) => f.path);
-    for (const must of ["out/cli.js", "out/core/runner.js", "out/pi/extension.js", "out/core/piImpact.js", "helper-static/Program.cs", "helper-static/ImpactStaticMap.csproj", "LICENSE", "README.md", "package.json"]) {
+    for (const must of ["out/cli.js", "out/core/runner.js", "out/pi/extension.js", "out/core/piImpact.js", "helper-static/Program.cs", "helper-static/ImpactStaticMap.csproj", "helper-capture/ImpactCapture.csproj", "helper-capture/Capture.cs", "LICENSE", "THIRD-PARTY-NOTICES.md", "README.md", "package.json"]) {
       assert.ok(files.includes(must), `tarball lacks ${must}`);
     }
     for (const f of files) {

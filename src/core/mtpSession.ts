@@ -363,6 +363,9 @@ export class MtpSessionRunner {
       this.drop(dll);
       return null;
     }
+    // A whole-project run whose results name no class (NUnit's nodes carry
+    // no location) is not a pass: the exec path's exit code decides.
+    if (picked === undefined && outcomes.length === 0) return null;
     return {
       ok: outcomes.every((o) => o.passed || o.skipped),
       outcomes,

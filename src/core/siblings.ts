@@ -30,6 +30,7 @@ import * as fs from "fs";
 import * as path from "path";
 import { probeSource, readCacheMeta, removeOrphanCache, shadowCommonDir } from "./cachePrune";
 import { acquireFileLock } from "./lock";
+import { FILE_EDGES_FILE, FileEdgesData } from "./fileEdges";
 import type { ImpactMapData, MapEntry } from "./map";
 import { buildProjectGraph, ProjectGraph, ProjectInfo, projectStamp, testProjects } from "./projects";
 import { cacheDirFor, cacheRoot, git, gitCommonDirSync, parseStatusZ, toRepoRelative } from "./util";
@@ -648,6 +649,22 @@ async function seedFrom(
   if (sibBindings?.version === 1 && !fs.existsSync(bindingsFile)) {
     writeJsonAtomic(bindingsFile, sibBindings);
     report.bindings = true;
+  }
+
+  // File-capture edges (docs/file-capture.md): keyed by repo path, so they
+  // carry over, but every observation is marked as made before any change
+  // here: the sibling ran its own code, so nothing narrows until a class
+  // has run in this checkout (which replaces its edges anyway).
+  const edgesFile = path.join(cache, FILE_EDGES_FILE);
+  const sibEdges = readJson<FileEdgesData>(path.join(c.sib.dir, FILE_EDGES_FILE));
+  if (sibEdges?.version === 1 && sibEdges.projects && !fs.existsSync(edgesFile)) {
+    const projects: FileEdgesData["projects"] = {};
+    for (const [k, p] of Object.entries(sibEdges.projects)) {
+      const classes: typeof p.classes = {};
+      for (const [cls, o] of Object.entries(p.classes ?? {})) classes[cls] = { ...o, t: 0 };
+      projects[k] = { ...p, classes, inventory: {} };
+    }
+    writeJsonAtomic(edgesFile, { version: 1, projects });
   }
 
   // Discovery rows: listed from the sibling's REAL checkout, so they are

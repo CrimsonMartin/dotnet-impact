@@ -1,0 +1,37 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    File-capture startup hook (docs/file-capture.md). Loaded into test
+    processes through DOTNET_STARTUP_HOOKS only while capture is on. net8.0 is
+    the lowest runtime Impact supports; the hook runs on every later one.
+
+    Harmony (MIT, see THIRD-PARTY-NOTICES.md) is restored from NuGet when
+    this helper is built on first use and copied next to the hook. It is
+    never loaded into the test's own AssemblyLoadContext: the hook loads a
+    second copy of itself and 0Harmony.dll into a private context (see
+    StartupHook.cs).
+  -->
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <RootNamespace>ImpactCapture</RootNamespace>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Lib.Harmony" Version="2.4.3" />
+    <!-- .NET 11+: Harmony 2.x refuses the runtime; 3.0 (pre-release) works.
+         Downloaded only, copied to harmony3/ and chosen at run time
+         (CaptureLoadContext.HarmonyPath). -->
+    <PackageDownload Include="Lib.Harmony" Version="[3.0.0-rc.11]" />
+  </ItemGroup>
+
+  <Target Name="ImpactCopyHarmony3" AfterTargets="Build">
+    <Copy SourceFiles="$([MSBuild]::EnsureTrailingSlash('$(NuGetPackageRoot)'))lib.harmony/3.0.0-rc.11/lib/net8.0/0Harmony.dll"
+          DestinationFolder="$(OutDir)harmony3" SkipUnchangedFiles="true" />
+  </Target>
+
+</Project>

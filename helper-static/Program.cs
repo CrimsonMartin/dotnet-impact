@@ -589,7 +589,7 @@ sealed class MapEngine
                     var attrName = AttributeTypeName(md, cah);
                     collector.AddAttribute(cah);
                     if (input.IsTest && attrName is "FactAttribute" or "TheoryAttribute" or "TestAttribute"
-                        or "TestCaseAttribute" or "TestMethodAttribute" or "DataTestMethodAttribute")
+                        or "TestCaseAttribute" or "TestCaseSourceAttribute" or "TestMethodAttribute" or "DataTestMethodAttribute")
                     {
                         isTestClass = true;
                     }

@@ -135,6 +135,11 @@
           "default": true,
           "description": "Self-tuning map (#31): apply binding edges learned from coverage runs (e.g. DI implementation files invisible to static analysis) when selecting tests for unmeasured classes. Edges only ADD files to impact closures — over-selection, never under-selection."
         },
+        "dotnetImpact.fileCapture": {
+          "type": "boolean",
+          "default": true,
+          "description": "File capture: record which test classes open which data files (any file a test project copies to its output, links or reads from its tree) during ordinary test runs, and run only those classes when such a file changes. Whenever that is not provably safe (project not completely observed yet, file read outside a single test class, new file, unsupported runtime), the whole test project runs as before, with the reason in the run detail. Loads Harmony into test processes through a startup hook; warm editor sessions pick up a change after a window reload. Environment override: IMPACT_FILE_CAPTURE=0/1."
+        },
         "dotnetImpact.warmCoverageRefresh": {
           "type": "boolean",
           "default": true,

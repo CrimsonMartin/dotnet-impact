@@ -46,7 +46,7 @@ const MARKER_FRESH_MS = 3 * TOUCH_MS;
 const PRUNE_INTERVAL_MS = DAY_MS;
 
 /** Rebuildable directories removed from a stale cache. Helper builds (`*-bin`) are matched by suffix. */
-const HEAVY_DIRS = ["shadow", "coverage-warm", "binlogs", "hotpatch-hosts"];
+const HEAVY_DIRS = ["shadow", "coverage-warm", "binlogs", "hotpatch-hosts", "capture"];
 /**
  * Build bookkeeping that describes the shadow's outputs; it goes with them so
  * the next open rebuilds instead of trusting stamps for outputs that are gone.
@@ -67,6 +67,7 @@ const LEGACY_HELPER_DIRS = ["helper-bin", "staticmap-bin", "impactdeltas-bin", "
 const LEARNED_STATE = [
   "impact-map.json",
   "learned-bindings.json",
+  "file-edges.json",
   "discovery-cache.json",
   "locate-cache.json",
   "staticmap-stamp.json",

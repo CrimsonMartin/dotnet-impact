@@ -62,6 +62,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   // selection time. Safe direction only (adds tests, never removes).
   runner.learnedBindingsEnabled =
     vscode.workspace.getConfiguration("dotnetImpact").get<boolean>("learnedBindings", true);
+  // File capture (docs/file-capture.md): data-file changes run the classes
+  // seen reading the file. IMPACT_FILE_CAPTURE still wins.
+  const fileCapture = vscode.workspace.getConfiguration("dotnetImpact").get<boolean>("fileCapture");
+  runner.fileCapture = fileCapture;
   // A brand-new checkout (git worktree) starts from a sibling checkout's cache.
   runner.seedFromSiblings = vscode.workspace.getConfiguration("dotnetImpact").get<boolean>("cache.seedFromSiblings", true);
   runner.seedBuildOutputs = vscode.workspace.getConfiguration("dotnetImpact").get<boolean>("cache.seedBuildOutputs", true);
@@ -89,6 +93,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       context.asAbsolutePath("helper-hotpatch"),
       (m) => output.appendLine(m)
     );
+    hot.fileCapture = fileCapture;
     hotReady = hot
       .prepareRunsettings()
       .catch((e) => {
@@ -133,6 +138,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (e.affectsConfiguration("dotnetImpact.dotnetPath")) applyDotnetPath();
       if (e.affectsConfiguration("dotnetImpact.reusePreviousBuild")) applyReuse();
+      // Selection follows at once; warm sessions keep the environment they
+      // were set up with until the window reloads.
+      if (e.affectsConfiguration("dotnetImpact.fileCapture") && runner) {
+        runner.fileCapture = vscode.workspace.getConfiguration("dotnetImpact").get<boolean>("fileCapture");
+      }
     })
   );
 

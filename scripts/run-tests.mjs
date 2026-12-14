@@ -93,7 +93,11 @@ function cleanup() {
 
 const child = spawn(process.execPath, ["--test", ...flags, ...files], {
   stdio: "inherit",
-  env: { ...process.env, IMPACT_CACHE_DIR: cacheRoot },
+  // File capture (docs/file-capture.md) is on by default for users; the
+  // suite turns it off unless asked (IMPACT_FILE_CAPTURE=1), so the tests of
+  // other features keep their selections and timings. The capture tests set
+  // it for the processes they start.
+  env: { ...process.env, IMPACT_CACHE_DIR: cacheRoot, IMPACT_FILE_CAPTURE: process.env.IMPACT_FILE_CAPTURE ?? "0" },
 });
 for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"]) {
   process.on(sig, () => child.kill(sig));

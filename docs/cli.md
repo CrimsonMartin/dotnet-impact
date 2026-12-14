@@ -259,6 +259,7 @@ line. This holds for every outcome, including usage errors (`reason:
 | `changedFiles` | the change set, repo-relative |
 | `fastPath` | `hit`, `miss` or `off` (whether the run was hot-patched). An in-process run reports `off`; a run served by `impact serve` reports any of them. It is absent when nothing was built. |
 | `autoMap` | only when this run created the checkout's impact map first: `{ "action": "built" \| "seeded", "classes": <test classes in the map>, "durationMs": <time of the map step> }`. `seeded` means a sibling checkout's map was taken over with nothing left to recompute. |
+| `dataFiles` | only when data files (non-code project inputs) changed and file capture is on ([file-capture.md](file-capture.md)): one entry per file, `{ "file": ..., "narrowed": { <test project>: <classes run> }, "fullProjects": { <test project>: <why it ran in full> } }`, each map present only when not empty |
 
 The keys always appear in the order shown, with absent optional fields left
 out. Paths are repo-relative with forward slashes. A build error in a file
@@ -333,6 +334,12 @@ redoes it from scratch, `--parallel <n>` bounds discovery concurrency, and
 exits 1 if the lock is held (nothing was built, and the caller must know) or
 the repository has no commits.
 
+`--capture` then runs, in full, every test project whose file-capture
+observation is not complete, so data-file changes narrow to the classes that
+read them from the next run on ([file-capture.md](file-capture.md)). Failing
+tests are listed but do not change the exit code; it prints each project's
+capture status.
+
 ## `impact doctor`
 
 Read-only diagnostics for a not-verified result. It takes no lock and builds
@@ -350,6 +357,9 @@ shadow:      /home/me/.impact/app-1a2b3c4d5e6f/shadow
 dotnet:      dotnet (SDK 10.0.403)
 sessions:    supported by the SDK's vstest (editor only; CLI runs use dotnet test)
 daemon:      running, pid 90112, up 12 min, 37 run(s) served, 896 MB in 7 process(es)
+capture:     on; data-file changes narrow to classes per test project:
+             App.Tests: complete (212 classes)
+             Legacy.Tests: incomplete: 40 of 51 classes observed since their last change
 ```
 
 `--format json` gives the same information as one object: `schema`,
@@ -361,7 +371,10 @@ daemon:      running, pid 90112, up 12 min, 37 run(s) served, 896 MB in 7 proces
 `sessions {vstestConsole, supportsSessions, usedByCli}` and
 `daemon {state, pid, build, uptimeSeconds, idleSeconds, idleMinutes, runs,
 memoryBytes, processes}` (`state`: `none`, `running`, `mismatch` for a daemon
-of another Impact build, `unresponsive`; see [serve.md](serve.md)). It exits 0 even
+of another Impact build, `unresponsive`; see [serve.md](serve.md)) and
+`fileCapture {enabled, projects: [{project, status}]}` (`status`:
+`complete (...)`, `incomplete: ...`, `unsupported: <reason>`, `not observed
+with file capture yet`; [file-capture.md](file-capture.md)). It exits 0 even
 outside a git repository.
 
 ## Environment
@@ -374,6 +387,9 @@ outside a git repository.
 | `IMPACT_NO_DAEMON=1` | `impact run` ignores a running daemon (as `--no-daemon`) |
 | `IMPACT_NO_AUTO_MAP=1` | `impact run` does not build a missing map (as `--no-build-map`) |
 | `IMPACT_SEED=0`, `IMPACT_SEED_BUILD=0` | no seeding of a new cache from a sibling checkout, or no seeding of its build outputs ([worktrees.md](worktrees.md)) |
+| `IMPACT_FILE_CAPTURE=0` / `=1` | file capture off / on, over `dotnetImpact.fileCapture` ([file-capture.md](file-capture.md)) |
+| `IMPACT_CAPTURE_FORCE_FAIL=1` | file capture reports every test process unsupported (a test seam: everything falls back to whole projects) |
+| `IMPACT_CAPTURE_HARMONY=2` / `=3` | which Harmony the capture hook loads (default: 3 on .NET 11 and later, else 2) |
 
 ## Recipes
 

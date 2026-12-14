@@ -12,6 +12,8 @@ helper-deltas/bin/
 helper-deltas/obj/
 helper-enc/bin/
 helper-enc/obj/
+helper-capture/bin/
+helper-capture/obj/
 bench/results/
 .pi/
 core.*
