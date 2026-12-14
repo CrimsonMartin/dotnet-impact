@@ -8,7 +8,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        n: [1, 2]
+        n: [1, 2, 3, 4, 5, 6]
+        framework: [xunit2, nunit]
     runs-on: macos-latest
     timeout-minutes: 60
     steps:
@@ -26,18 +27,11 @@ jobs:
             10.0.x
             11.0.x
       - run: npm run compile
-      - name: Loop the vstest cells
+      - name: First cells on a fresh machine
         shell: bash
         run: |
-          fails=0
-          for i in 1 2 3 4 5; do
-            echo "::group::iteration $i"
-            dotnet build-server shutdown >/dev/null 2>&1 || true
-            pkill -f VBCSCompiler || true; pkill -f MSBuild || true
-            IMPACT_CAPTURE_MATRIX=all IMPACT_CAPTURE_TFMS=net8.0,net9.0 IMPACT_CAPTURE_MATRIX_OUT="$RUNNER_TEMP/cm-$i.json" \
-              node scripts/run-tests.mjs out/test/capture-matrix.test.js > "$RUNNER_TEMP/log-$i.txt" 2>&1 || fails=$((fails+1))
-            echo "::endgroup::"
-            grep -E "^FAILED|: failed \(" "$RUNNER_TEMP/log-$i.txt" | cut -c1-4000 || true
-            grep -A30 "stderr of the last run" "$RUNNER_TEMP/log-$i.txt" | head -60 || true
-          done
-          echo "iterations with a failure: $fails"
+          IMPACT_CAPTURE_MATRIX=${{ matrix.framework }} IMPACT_CAPTURE_TFMS=net8.0,net9.0 IMPACT_CAPTURE_MATRIX_OUT="$RUNNER_TEMP/cm.json" \
+            node scripts/run-tests.mjs out/test/capture-matrix.test.js > "$RUNNER_TEMP/log.txt" 2>&1 && echo "no failure" && exit 0
+          grep -E "^FAILED|: failed \(" "$RUNNER_TEMP/log.txt" | cut -c1-6000 || true
+          grep -A40 "stderr of the last run" "$RUNNER_TEMP/log.txt" | head -80 || true
+          exit 1
