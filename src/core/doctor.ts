@@ -5,6 +5,8 @@ import { lockInfo } from "./lock";
 import { daemonStatus } from "./serve/client";
 import { ImpactMap } from "./map";
 import { buildProjectGraph, testProjects } from "./projects";
+import { fileCaptureOn } from "./capture";
+import { Runner } from "./runner";
 import { cacheDirFor, exec, git, locateDotnet } from "./util";
 import { vstestSupportsSessions } from "./vstestSession";
 
@@ -29,6 +31,13 @@ export interface DoctorReport {
   sessions: { vstestConsole: string | null; supportsSessions: boolean | null; usedByCli: false };
   /** `impact serve` for this repo (what `impact serve --status` shows). */
   daemon: DoctorDaemon;
+  /**
+   * File capture (docs/file-capture.md): on/off, and per test project
+   * whether its data-file changes can narrow to classes: "complete (...)",
+   * "incomplete: n of m classes observed ...", "unsupported: <reason>",
+   * "not observed with file capture yet".
+   */
+  fileCapture?: { enabled: boolean; projects: Array<{ project: string; status: string }> };
 }
 
 export interface DoctorDaemon {
@@ -126,6 +135,13 @@ export async function collectDoctor(repoRoot: string | undefined, cwd: string): 
     };
     const shadowDir = path.join(cache, "shadow");
     report.shadow = { present: fs.existsSync(path.join(shadowDir, ".git")), path: shadowDir };
+
+    const enabled = fileCaptureOn();
+    try {
+      report.fileCapture = { enabled, projects: enabled ? new Runner(repoRoot).fileCaptureStatus() : [] };
+    } catch {
+      report.fileCapture = { enabled, projects: [] };
+    }
   }
 
   const dotnet = locateDotnet();
@@ -268,5 +284,16 @@ export function renderDoctor(r: DoctorReport): string {
         : "not in this SDK's vstest; the editor fetches vstest 18.9 from NuGet (CLI runs use dotnet test)"
   );
   if (r.repoRoot) row("daemon", renderDaemon(r.daemon));
+  if (r.fileCapture) {
+    row(
+      "capture",
+      r.fileCapture.enabled
+        ? r.fileCapture.projects.length === 0
+          ? "on (no test projects)"
+          : "on; data-file changes narrow to classes per test project:"
+        : "off (IMPACT_FILE_CAPTURE=0 or dotnetImpact.fileCapture): data-file changes run whole test projects"
+    );
+    for (const p of r.fileCapture.projects) lines.push(`${"".padEnd(13)}${p.project}: ${p.status}`);
+  }
   return `${lines.join("\n")}\n`;
 }

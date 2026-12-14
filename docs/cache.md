@@ -66,6 +66,7 @@ All under `dotnetImpact.*`; defaults shown.
 | `cache.staleDays` | `30` | Days without opening a repo before its rebuildable cache parts are removed. `0` disables. |
 | `cache.removeAfterDays` | `180` | Days without opening a repo before its whole cache is removed. `0` disables. |
 | `cache.maxSizeGb` | `20` | Size budget for all caches together; least recently used repos are trimmed first. `0` disables. |
+| `fileCapture` | `true` | Record which test classes open which data files and run only those for a data-file change, when provably safe ([file-capture.md](file-capture.md)). `IMPACT_FILE_CAPTURE=0` turns it off for the CLI too. Its state is `file-edges.json` (kept like the map) and `capture/` (per-process records, removed with the shadow). |
 | `cache.seedFromSiblings` | `true` | Seed a brand-new checkout's cache from another checkout of the same repository ([worktrees.md](worktrees.md)). `IMPACT_SEED=0` turns it off for the CLI too. |
 | `cache.seedBuildOutputs` | `true` | Also seed the reusable shadow build outputs. `IMPACT_SEED_BUILD=0` turns it off for the CLI too. |
 

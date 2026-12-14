@@ -16,6 +16,7 @@ import {
 } from "./coverage";
 import {
   classesRecord,
+  classOf,
   diffListings,
   DiscoveryCache,
   DiscoveryConfirmation,
@@ -25,6 +26,8 @@ import {
   parseListedTests,
 } from "./discover";
 import { mtpListTests, mtpOutcomes, mtpRun, parseMtpRunOutput } from "./mtp";
+import { captureEnv, dotnetTestEnvArgs, ensureCaptureHook, fileCaptureOn, ingestCapture, IngestProject, sweepCapture, captureDirFor } from "./capture";
+import { canonClass, captureStatus, completeness, FileEdges, narrowFor, NarrowResult, ProjectContext } from "./fileEdges";
 import {
   affectedTestProjects,
   buildProjectGraph,
@@ -147,6 +150,19 @@ export class Runner {
    * IMPACT_SEED=0 turns it off everywhere.
    */
   seedFromSiblings = true;
+  /**
+   * File capture (docs/file-capture.md): observe which test classes open
+   * which data files in ordinary test runs, and run only those classes for
+   * a changed data file when the trust rule holds. The extension mirrors
+   * dotnetImpact.fileCapture here; undefined keeps the default;
+   * IMPACT_FILE_CAPTURE=0/1 wins over both.
+   */
+  fileCapture: boolean | undefined = undefined;
+  get fileCaptureOn(): boolean {
+    return fileCaptureOn(this.fileCapture);
+  }
+  /** Learned file edges (fileEdges.ts), per repository. */
+  readonly fileEdges: FileEdges;
   /** Also seed shadow build outputs (dotnetImpact.cache.seedBuildOutputs; IMPACT_SEED_BUILD=0). */
   seedBuildOutputs = true;
   /** What seeding did for this cache in this process, if it ran. */
@@ -228,6 +244,7 @@ export class Runner {
   constructor(readonly repoRoot: string) {
     this.map = new ImpactMap(repoRoot);
     this.bindings = new LearnedBindings(repoRoot);
+    this.fileEdges = new FileEdges(repoRoot);
     this.lastFailures = this.loadLastFailures();
     this.staticMapper = new StaticMapper(
       repoRoot,
@@ -289,6 +306,7 @@ export class Runner {
       this.seedRestorePending = true;
       this.map.reload();
       this.bindings.reload();
+      this.fileEdges.reload();
       this.logSink(report.summary);
     } catch (e) {
       this.logSink(`seed: skipped (${e instanceof Error ? e.message : String(e)})`);
@@ -623,6 +641,8 @@ export class Runner {
       alive.set(rel, set);
     }
     const removed = this.map.prune(alive, live);
+    // File capture: observations of classes that are no longer discovered go too.
+    this.fileEdges.prune(new Map([...alive].map(([rel, set]) => [rel.toLowerCase(), [...set]])));
     if (removed.length > 0) {
       onPhase?.(`pruned ${removed.length} stale map entries`);
       for (const cls of removed) this.lastFailures.delete(cls);
@@ -921,31 +941,196 @@ export class Runner {
       }
       inputs.push({ file: f, projects });
     }
-    // Per-file narrowing (e.g. to the test classes seen reading the file)
-    // belongs here, between the projects a file is an input of and the
-    // tests that run; today each such project's dependent test projects run
-    // in full.
+    // Per file and test project: the test classes file capture saw reading
+    // the file, when the trust rule holds (fileEdges.ts narrowFor);
+    // otherwise, and with capture off, the whole test project runs.
+    const narrow = this.fileCaptureOn && inputs.length > 0 ? this.dataFileNarrowing(rel) : undefined;
+    const classOwners: Record<string, string> = {};
     const inputFiles: InputFileReason[] = [];
     for (const { file, projects } of inputs) {
       const tests = dependentTestProjects(graph, projects);
       if (tests.length === 0) continue;
-      for (const p of tests) fallback.set(p.csproj.toLowerCase(), p);
-      inputFiles.push({ file, testProjects: tests.map((p) => p.name).sort() });
+      const reason: InputFileReason = { file, testProjects: [] };
+      for (const p of tests.sort((a, b) => a.name.localeCompare(b.name))) {
+        const n = narrow?.(file, p);
+        if (n?.narrowed) {
+          const owner = toRepoRelative(this.repoRoot, p.csproj);
+          for (const c of n.classes) {
+            if (!classes.includes(c)) classes.push(c);
+            if (!this.map.entry(c)) classOwners[c] = owner;
+          }
+          (reason.narrowed ??= {})[p.name] = n.classes.length;
+          continue;
+        }
+        fallback.set(p.csproj.toLowerCase(), p);
+        reason.testProjects.push(p.name);
+        if (n) (reason.reasons ??= {})[p.name] = n.reason;
+      }
+      inputFiles.push(reason);
     }
+    classes.sort();
     // Don't double-run: if a fallback project is being run in full, drop its mapped classes.
     const fallbackRel = new Set(
       [...fallback.values()].map((p) => toRepoRelative(this.repoRoot, p.csproj).toLowerCase())
     );
     const filteredClasses = classes.filter(
-      (c) => !fallbackRel.has((this.map.entry(c)?.csproj ?? "").toLowerCase())
+      (c) => !fallbackRel.has((this.map.entry(c)?.csproj ?? classOwners[c] ?? "").toLowerCase())
     );
+    const owners = Object.fromEntries(Object.entries(classOwners).filter(([c]) => filteredClasses.includes(c)));
     return {
       classes: filteredClasses,
       fallbackProjects: [...fallback.values()],
       changedFiles: rel,
+      ...(Object.keys(owners).length > 0 ? { classOwners: owners } : {}),
       ...(buildFiles.length > 0 ? { buildFiles } : {}),
       ...(inputFiles.length > 0 ? { inputFiles } : {}),
     };
+  }
+
+  // ---- file capture (docs/file-capture.md) ----
+
+  /** Discovered test classes of a test project: the discovery cache, else the map's rows. */
+  private discoveredClassesOf(csprojRel: string): string[] {
+    const fromDiscovery = new Set<string>();
+    for (const m of this.discoveredMethodsFor(csprojRel)) {
+      const c = classOf(m);
+      if (c) fromDiscovery.add(c);
+    }
+    if (fromDiscovery.size > 0) return [...fromDiscovery].sort();
+    return this.map.classes().filter((c) => (this.map.entry(c)?.csproj ?? "").toLowerCase() === csprojRel.toLowerCase());
+  }
+
+  /**
+   * The trust-rule context of each test project, for one selection: when
+   * the code each class's tests run last changed (newest mtime of its map
+   * row and of the project's MSBuild files; a class without a row: of all
+   * the project's C# sources), and whether the change set touches the
+   * project's own C# sources.
+   */
+  private captureContexts(changed: string[]): { contextOf: (p: ProjectInfo) => ProjectContext } {
+    const graph = this.projectGraph();
+    const mtimes = new Map<string, number>();
+    const mtime = (rel: string): number => {
+      let m = mtimes.get(rel);
+      if (m === undefined) {
+        try {
+          m = fs.statSync(path.join(this.repoRoot, rel)).mtimeMs;
+        } catch {
+          m = Infinity; // gone: whatever observed it is out of date
+        }
+        mtimes.set(rel, m);
+      }
+      return m;
+    };
+    const rows = new Map<string, string>();
+    for (const c of this.map.classes()) rows.set(canonClass(c), c);
+    const contexts = new Map<string, ProjectContext>();
+    const contextOf = (p: ProjectInfo): ProjectContext => {
+      const rel = toRepoRelative(this.repoRoot, p.csproj);
+      let ctx = contexts.get(rel);
+      if (ctx) return ctx;
+      // The project file and the MSBuild files it reads (buildInputs also
+      // holds the data files its items take in from elsewhere: not code).
+      const msbuild = [p.csproj, ...(p.buildInputs ?? []), ...(p.imports ?? [])]
+        .filter((f) => isCodeName(f))
+        .map((f) => toRepoRelative(this.repoRoot, f));
+      const projectChange = Math.max(0, ...msbuild.map(mtime).filter((m) => m !== Infinity));
+      let allSources: number | undefined;
+      const sourcesChange = () =>
+        (allSources ??= Math.max(
+          projectChange,
+          ...[...projectFingerprints(this.repoRoot, p).entries()]
+            .filter(([f]) => f.endsWith(".cs"))
+            .map(([, fp]) => Number(fp.split(":")[0]) || 0)
+        ));
+      ctx = {
+        csproj: rel,
+        classes: this.discoveredClassesOf(rel),
+        lastChange: (cls: string) => {
+          const name = rows.get(canonClass(cls));
+          const entry = name ? this.map.entry(name) : undefined;
+          if (!entry) return sourcesChange();
+          return Math.max(projectChange, ...entry.files.map(mtime));
+        },
+        testSourcesChanged: changed.some(
+          (f) => /\.cs$/i.test(f) && projectForFile(graph, path.join(this.repoRoot, f)) === p
+        ),
+      };
+      contexts.set(rel, ctx);
+      return ctx;
+    };
+    return { contextOf };
+  }
+
+  private dataFileNarrowing(changed: string[]): (file: string, p: ProjectInfo) => NarrowResult {
+    const { contextOf } = this.captureContexts(changed);
+    return (file, p) => narrowFor(file, this.fileEdges.project(toRepoRelative(this.repoRoot, p.csproj)), contextOf(p));
+  }
+
+  /** Capture status per test project, for `impact doctor`. */
+  fileCaptureStatus(): Array<{ project: string; status: string }> {
+    const { contextOf } = this.captureContexts([]);
+    return testProjects(this.projectGraph()).map((p) => ({
+      project: p.name,
+      status: captureStatus(this.fileEdges.project(toRepoRelative(this.repoRoot, p.csproj)), contextOf(p)),
+    }));
+  }
+
+  /** Test projects whose capture observation is not complete (`impact build-map --capture`). */
+  incompleteCaptureProjects(): ProjectInfo[] {
+    const { contextOf } = this.captureContexts([]);
+    return testProjects(this.projectGraph()).filter(
+      (p) => !completeness(this.fileEdges.project(toRepoRelative(this.repoRoot, p.csproj)), contextOf(p)).complete
+    );
+  }
+
+  /** The capture environment for this run's test processes on the build path, or null. */
+  private async captureEnvForRun(): Promise<Record<string, string> | null> {
+    if (!this.fileCaptureOn) return null;
+    const dll = await ensureCaptureHook((m) => this.logSink(m));
+    return dll ? captureEnv(this.repoRoot, dll) : null;
+  }
+
+  /** Turn this run's capture files into observations (fileEdges.ts). Never throws. */
+  private ingestRun(since: number, t: number, ran: Map<string, { full: boolean; ok: boolean }>, outcomes: TestOutcome[]): void {
+    if (!this.fileCaptureOn || ran.size === 0 || !this.shadow) return;
+    try {
+      const graph = this.projectGraph();
+      const projects: IngestProject[] = [];
+      for (const [rel, { full, ok }] of ran) {
+        const info = this.projectInfoFor(rel);
+        if (!info) continue;
+        const own = new Set(this.discoveredClassesOf(rel).map(canonClass));
+        projects.push({
+          csproj: rel,
+          closure: referenceClosure(graph, [info]),
+          outputDirs: this.findTestDlls(rel).map((d) => path.dirname(d)),
+          full,
+          ok,
+          outcomes: outcomes.filter((o) => own.has(canonClass(o.classFqn)) || (this.map.entry(o.classFqn)?.csproj ?? "").toLowerCase() === rel.toLowerCase()),
+          discovered: this.discoveredClassesOf(rel),
+        });
+      }
+      const runs = ingestCapture({
+        repoRoot: this.repoRoot,
+        shadowDir: this.shadow.dir,
+        graph,
+        since,
+        t,
+        projects,
+        fingerprints: (q) => this.fingerprintsOf(q),
+      });
+      this.fileEdges.apply(runs);
+      for (const r of runs) {
+        this.logSink(
+          `file capture: ${r.csproj}: ${r.observed.size} class(es) observed` +
+            (r.unsupported ? ` (unsupported: ${r.unsupported})` : "")
+        );
+      }
+      sweepCapture(captureDirFor(this.repoRoot));
+    } catch (e) {
+      this.logSink(`file capture: ingest failed (${e instanceof Error ? e.message : String(e)})`);
+    }
   }
 
   /** Class FQNs that failed in the previous run, for failure-first ordering. */
@@ -1755,6 +1940,9 @@ export class Runner {
     let fastPatched = false;
     let fastSkip = ""; // why the fast path was not even attempted
     if (affected.changedFiles.length === 0) fastSkip = "no-changed-files";
+    // A changed data file reaches the tests only through the build, which
+    // refreshes the output copy they read; a delta cannot carry it.
+    else if ((affected.inputFiles?.length ?? 0) > 0) fastSkip = "data-files";
     // Without warm MTP sessions, MTP invocations run in FRESH processes that
     // load the assemblies on disk — a hot patch pushed to warm hosts would
     // never reach them and the MTP tests would run stale code green. With
@@ -1833,6 +2021,9 @@ export class Runner {
     // involved test projects, which is always correct.
     let buildMs = 0;
     let failedBuildRels: string[] = [];
+    // File capture: the hook rides along on the build path's test processes
+    // (warm sessions carry it from their runsettings). Built once, shared.
+    const capturePending = this.captureEnvForRun();
     if (!fastPatched) {
       // Windows keeps loaded assemblies locked — and every warm testhost
       // locks its dependency dlls too, not just its own test dll, so ALL
@@ -1859,7 +2050,22 @@ export class Runner {
       output += built.output;
       failedBuildRels = built.failedRels;
     }
+    // A warm test host keeps what earlier runs left in static state: a
+    // cache filled from a data file (Lazy<T>, a static field) would keep
+    // serving the old content after the file changed. The hosts of the test
+    // projects a data-file change runs start fresh.
+    if (!fastPatched && (affected.inputFiles?.length ?? 0) > 0) {
+      for (const rel of allRels) {
+        for (const dll of this.findTestDlls(rel)) {
+          if (this.sessions?.available) await this.sessions.release(dll).catch(() => undefined);
+          await this.mtpSessions?.release(dll).catch(() => undefined);
+        }
+      }
+    }
     const tTest = Date.now();
+    const capEnv = await capturePending;
+    /** Test projects that ran this time: any invocation unfiltered, every invocation exited 0. */
+    const ran = new Map<string, { full: boolean; ok: boolean }>();
 
     // Failure-first: split mapped classes into a quick red pass and the rest.
     const failedNow = affected.classes.filter((c) => this.lastFailures.has(c));
@@ -1884,12 +2090,12 @@ export class Runner {
     // fallback) must not; the whole run is redone on the build path instead.
     const patchedOnly = fastPatched && (this.hotpatch?.generation ?? 0) > 0;
     let unpatchedProcess = "";
-    const runInvocation = async (inv: { rel: string; filter?: string; classes?: string[] }) => {
+    const runInvocation = async (inv: { rel: string; filter?: string; classes?: string[] }): Promise<{ ok: boolean; outcomes: TestOutcome[]; output: string; skippedBuild?: boolean }> => {
       const skips = this.buildFailureSkips(failedBuildRels, inv.rel, inv.classes);
       if (skips) {
         this.logSink(`${inv.rel}: build failed — tests skipped, stale binaries not run`);
         // ok stays governed by built.ok; the skips themselves aren't failures.
-        return { ok: true, outcomes: skips, output: "" };
+        return { ok: true, outcomes: skips, output: "", skippedBuild: true };
       }
       // MTP project: vstest can't host it and it ignores TRX loggers, so it
       // runs through Testing.Platform surfaces instead. Preferred: the warm
@@ -1929,7 +2135,7 @@ export class Runner {
           const discovered = this.discoveredMethodsFor(inv.rel);
           const results = [];
           for (const dll of dlls) {
-            const r = await mtpRun(dll, this.shadow!.dir, signal);
+            const r = await mtpRun(dll, this.shadow!.dir, signal, capEnv ?? undefined);
             const parsed = parseMtpRunOutput(r.stdout + r.stderr);
             results.push({
               ok: r.code === 0,
@@ -1975,7 +2181,7 @@ export class Runner {
       }
       return this.dotnetTest(
         this.shadowPath(path.join(this.repoRoot, inv.rel)),
-        [...(inv.filter ? ["--filter", inv.filter] : []), "--no-build"],
+        [...(inv.filter ? ["--filter", inv.filter] : []), "--no-build", ...dotnetTestEnvArgs(capEnv)],
         signal
       );
     };
@@ -1990,6 +2196,13 @@ export class Runner {
             const i = next++;
             if (i >= invocations.length) return;
             const res = await runInvocation(invocations[i]);
+            if (!res.skippedBuild) {
+              const before = ran.get(invocations[i].rel);
+              ran.set(invocations[i].rel, {
+                full: (before?.full ?? false) || invocations[i].filter === undefined,
+                ok: (before?.ok ?? true) && res.ok,
+              });
+            }
             ok = ok && (res.ok || signal?.aborted === true);
             output += res.output;
             outcomes.push(...res.outcomes);
@@ -2028,6 +2241,8 @@ export class Runner {
       }
       this.saveLastFailures();
       recordRecentRuns(this.repoRoot, allRels);
+      // What the test processes opened, as of the code this run tested.
+      this.ingestRun(tTest - 50, Math.min(tStart, this.syncedAtMs || tStart), ran, outcomes);
       // A build just loaded fresh baselines into a service that has yet to
       // emit anything: let it warm up now, after the results are in, rather
       // than inside the next save.

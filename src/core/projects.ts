@@ -452,23 +452,48 @@ export interface InputFileReason {
   file: string;
   /** Names of the test projects it put into fallbackProjects. */
   testProjects: string[];
+  /**
+   * Test projects file capture narrowed to the classes seen reading the
+   * file (docs/file-capture.md): project name -> how many classes run.
+   */
+  narrowed?: Record<string, number>;
+  /** With file capture on: why each project in testProjects still ran in full. */
+  reasons?: Record<string, string>;
 }
 
 /**
- * Why whole test projects ran for changed non-code inputs; undefined when
- * none did. One sentence for logs and reports, as buildFilesDetail.
+ * Why whole test projects ran for changed non-code inputs, or which
+ * classes file capture narrowed them to; undefined when neither. One
+ * sentence for logs and reports, as buildFilesDetail.
  */
 export function inputFilesDetail(inputs: InputFileReason[] | undefined): string | undefined {
   if (!inputs || inputs.length === 0) return undefined;
-  const shown =
-    inputs
-      .slice(0, 3)
-      .map((i) => `${i.file} -> ${i.testProjects.join(", ")}`)
-      .join("; ") + (inputs.length > 3 ? `; +${inputs.length - 3} more` : "");
-  return (
-    `project files without mapped tests changed (${shown}): ` +
-    "every test project that includes them, links them or references a project that does ran in full"
-  );
+  const parts: string[] = [];
+  const full = inputs.filter((i) => i.testProjects.length > 0);
+  if (full.length > 0) {
+    const shown =
+      full
+        .slice(0, 3)
+        .map((i) => {
+          const why = Object.values(i.reasons ?? {})[0];
+          return `${i.file} -> ${i.testProjects.join(", ")}${why ? ` (file capture: ${why})` : ""}`;
+        })
+        .join("; ") + (full.length > 3 ? `; +${full.length - 3} more` : "");
+    parts.push(
+      `project files without mapped tests changed (${shown}): ` +
+        "every test project that includes them, links them or references a project that does ran in full"
+    );
+  }
+  const narrowed = inputs.filter((i) => i.narrowed && Object.keys(i.narrowed).length > 0);
+  if (narrowed.length > 0) {
+    const shown =
+      narrowed
+        .slice(0, 3)
+        .map((i) => `${i.file} -> ${Object.entries(i.narrowed!).map(([p, n]) => `${n} class${n === 1 ? "" : "es"} of ${p}`).join(", ")}`)
+        .join("; ") + (narrowed.length > 3 ? `; +${narrowed.length - 3} more` : "");
+    parts.push(`data files narrowed by file capture to the classes seen reading them (${shown})`);
+  }
+  return parts.length > 0 ? parts.join("; ") : undefined;
 }
 
 /** Why whole test projects ran (shared MSBuild files, non-code inputs), as one detail line. */

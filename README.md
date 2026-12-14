@@ -152,6 +152,11 @@ Actions workflow: [docs/ci.md](docs/ci.md).
   links them or references a project that does, in full. A file outside
   every project that no project item names (say, read by a relative path)
   runs nothing.
+- With file capture, a data file runs only the test classes seen opening it
+  once every class of the project has been observed. Not seen: a value a
+  helper caches in a hand-rolled static field (`data ??= File.ReadAllText(...)`)
+  and other classes reuse, existence probes (`File.Exists`), files read by
+  child processes or native code ([docs/file-capture.md](docs/file-capture.md#blind-spots)).
 - A changed **public/internal signature** takes the rebuild path unless every
   project that consumes it is already in the hot-patch session (has a
   baseline from an earlier build). With all consumers present the engine
@@ -178,6 +183,7 @@ All under `dotnetImpact.*`; defaults shown.
 | `liveMapRefresh` | `true` | After each run, re-measure coverage for the classes that ran to keep map rows fresh. |
 | `warmCoverageRefresh` | `true` | Collect that coverage through a resident `dotnet-coverage` session (installed on first use). |
 | `learnedBindings` | `true` | Apply binding edges learned from coverage (DI implementations etc.) when selecting tests; only ever adds tests. |
+| `fileCapture` | `true` | Record which test classes open which data files during test runs and run only those classes when such a file changes, falling back to the whole project whenever that is not provably safe ([docs/file-capture.md](docs/file-capture.md)). `IMPACT_FILE_CAPTURE=0` turns it off everywhere. |
 | `surfaceBuildWarnings` | `"auto"` | Show build warnings as squigglies; `auto` = only when the C# extension isn't installed. Errors always show. |
 | `testProjectGlobs` | `["**/*Test*.csproj", "**/*.Tests.csproj"]` | Which csproj files count as test projects. |
 | `dotnetPath` | `""` | Explicit `dotnet` executable; empty = auto-detect. |

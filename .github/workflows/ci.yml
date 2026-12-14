@@ -128,3 +128,66 @@ jobs:
           done
       - run: dotnet --list-sdks && dotnet --list-runtimes
       - run: npm test
+
+  # File capture (docs/file-capture.md) across operating systems, test
+  # frameworks/hosts and target frameworks: one fixture per framework/host
+  # and .NET 8/9/10/11. Each cell must end as "narrowing works" or
+  # "unsupported, fell back" (an allowed outcome: the run reported why and
+  # ran whole projects); wrong narrowing, a crash or changed test results
+  # fail the job. The summary prints every cell's outcome.
+  capture-matrix:
+    name: capture-matrix (${{ matrix.os }}, ${{ matrix.framework }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        framework: [xunit2, xunit3, nunit, mstest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      # SDK 11 builds every target framework; the older SDKs bring their
+      # runtimes.
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            9.0.x
+            10.0.x
+            11.0.x
+      - run: dotnet --list-sdks && dotnet --list-runtimes
+        shell: bash
+      - run: npm run compile
+      - name: Capture scenario per framework/host and target framework
+        run: node scripts/run-tests.mjs out/test/capture-matrix.test.js
+        env:
+          IMPACT_CAPTURE_MATRIX: ${{ matrix.framework }}
+          IMPACT_CAPTURE_MATRIX_OUT: ${{ github.workspace }}/capture-matrix-${{ matrix.os }}-${{ matrix.framework }}.json
+      - name: Outcome per cell
+        if: always()
+        shell: bash
+        run: node scripts/capture-matrix-summary.mjs capture-matrix-*.json >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v6
+        if: always()
+        with:
+          name: capture-matrix-${{ matrix.os }}-${{ matrix.framework }}
+          path: capture-matrix-*.json
+          retention-days: 14
+
+  # Every capture-matrix cell in one table.
+  capture-matrix-summary:
+    needs: capture-matrix
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/download-artifact@v6
+        with:
+          pattern: capture-matrix-*
+          path: capture-results
+      - run: node scripts/capture-matrix-summary.mjs capture-results >> "$GITHUB_STEP_SUMMARY"

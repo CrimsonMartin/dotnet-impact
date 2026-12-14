@@ -20,6 +20,7 @@ const BOOL_FLAGS = new Set([
   "--staged",
   "--refresh",
   "--if-missing",
+  "--capture",
   "--ci",
   "--strict",
   "--dry-run",
@@ -35,7 +36,7 @@ const BOOL_FLAGS = new Set([
 ]);
 
 const COMMAND_FLAGS: Record<string, string[]> = {
-  "build-map": ["--refresh", "--parallel", "--if-missing"],
+  "build-map": ["--refresh", "--parallel", "--if-missing", "--capture"],
   affected: ["--base", "--staged", "--format"],
   run: [
     "--base",

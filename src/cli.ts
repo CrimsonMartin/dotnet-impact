@@ -3,7 +3,8 @@
  * Impact CLI — same core as the VS Code extension, callable from
  * pre-commit hooks and AI coding agents. Reference: docs/cli.md.
  *
- *   impact build-map [--refresh] [--parallel <n>] [--if-missing]   build/refresh the impact map
+ *   impact build-map [--refresh] [--parallel <n>] [--if-missing] [--capture]   build/refresh the impact map
+ *              (--capture: also run test projects not yet observed by file capture)
  *   impact affected [file ...] [--base <ref>] [--staged] [--format lines|json]
  *   impact run [file ...] [--base <ref>] [--staged] [--strict] [--format text|json]
  *              [--timeout <s>] [--wait-lock <s>] [--no-build-map]   run affected tests
@@ -63,7 +64,7 @@ import { cacheDirFor, git, setDotnetPath } from "./core/util";
 const USAGE =
   "usage: impact <build-map|affected|run|status|doctor> [file ...] " +
   "[--base <ref>] [--staged] [--refresh] [--parallel <n>] " +
-  "[--if-missing] [--format lines|text|json] [--strict] [--timeout <s>] [--wait-lock <s>] [--daemon|--no-daemon]\n" +
+  "[--if-missing] [--capture] [--format lines|text|json] [--strict] [--timeout <s>] [--wait-lock <s>] [--daemon|--no-daemon]\n" +
   "       [--no-build-map]\n" +
   "       impact cache <status|prune|clear> [--dry-run] [--stale-days <n>] [--max-size-gb <n>]\n" +
   "       impact serve [--idle-minutes <n>] [--detach|--stop|--status]\n" +
@@ -97,6 +98,39 @@ function writeOut(text: string): Promise<void> {
 /** IMPACT_NO_AUTO_MAP=1 (also true/yes/on) switches the automatic map build off. */
 function envOff(v: string | undefined): boolean {
   return ["1", "true", "yes", "on"].includes((v ?? "").trim().toLowerCase());
+}
+
+/**
+ * `impact build-map --capture`: run every test project whose file-capture
+ * observation is incomplete in full, once, so data-file changes can narrow
+ * to classes from then on (docs/file-capture.md). Test failures are
+ * reported, not fatal: the observation still counts (failing classes are
+ * always selected for their project's data files).
+ */
+async function observeWithCapture(runner: Runner): Promise<void> {
+  if (!runner.fileCaptureOn) {
+    console.error("file capture is off (IMPACT_FILE_CAPTURE=0); nothing to observe");
+    return;
+  }
+  const pending = runner.incompleteCaptureProjects();
+  if (pending.length === 0) {
+    console.log("file capture: every test project is completely observed");
+    return;
+  }
+  process.stderr.write(`file capture: running ${pending.length} test project(s) in full: ${pending.map((p) => p.name).join(", ")}\n`);
+  const prevLog = runner.logSink;
+  runner.logSink = (m) => {
+    if (m.startsWith("file capture:")) process.stderr.write(`${m}\n`);
+    prevLog(m);
+  };
+  try {
+    const r = await runner.runAffected({ classes: [], fallbackProjects: pending, changedFiles: [] });
+    const failed = r.outcomes.filter((o) => !o.passed && !o.skipped).length;
+    console.log(`file capture: observed ${r.outcomes.length} test(s)${failed > 0 ? `, ${failed} failing` : ""}`);
+  } finally {
+    runner.logSink = prevLog;
+  }
+  for (const s of runner.fileCaptureStatus()) console.log(`  ${s.project}: ${s.status}`);
 }
 
 async function findRepoRoot(cwd: string): Promise<string> {
@@ -472,6 +506,7 @@ async function main(): Promise<number> {
         });
         console.log(`mapped ${res.mapped} test classes; ${res.failed.length} failures`);
         for (const f of res.failed) console.error(`  failed: ${f}`);
+        if (parsed.flags.has("--capture")) await observeWithCapture(runner);
         return 0;
       } finally {
         release();

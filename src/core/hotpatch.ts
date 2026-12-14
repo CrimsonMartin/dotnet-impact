@@ -6,6 +6,7 @@ import * as path from "path";
 import type { BuildDiagnostic } from "./buildDiagnostics";
 import { ProjectGraph, projectForFile } from "./projects";
 import type { DiagnosticsEvent } from "./runner";
+import { captureEnv, ensureCaptureHook, fileCaptureOn, runsettingsEnv } from "./capture";
 import { ensureSharedHelper } from "./sharedHelpers";
 import { cacheDirFor, exec, resolveDotnet, toRepoRelative } from "./util";
 
@@ -64,6 +65,15 @@ export class HotPatcher {
     this.runsettingsFile = path.join(cache, `hot${suffix}.runsettings`);
   }
 
+  /**
+   * File capture in the warm hosts (docs/file-capture.md): the extension
+   * mirrors dotnetImpact.fileCapture here before prepareRunsettings;
+   * undefined keeps the default, IMPACT_FILE_CAPTURE wins. The capture hook
+   * then joins the hot-patch hook in DOTNET_STARTUP_HOOKS.
+   */
+  fileCapture: boolean | undefined = undefined;
+  private captureVars: Record<string, string> | null = null;
+
   /** Write the runsettings (hook dll must exist first); call before sessions start. */
   async prepareRunsettings(): Promise<boolean> {
     try {
@@ -79,15 +89,16 @@ export class HotPatcher {
     const hook = await this.buildHelper(this.hookSrcDir, "ImpactHotPatch");
     if (!hook) return false;
     this.hookDll = hook;
+    this.captureVars = null;
+    if (fileCaptureOn(this.fileCapture)) {
+      const dll = await ensureCaptureHook(this.log, path.join(path.dirname(this.hookSrcDir), "helper-capture"));
+      if (dll) this.captureVars = captureEnv(this.repoRoot, dll, hook);
+    }
     fs.mkdirSync(this.hotDir, { recursive: true });
+    const env = this.hookEnv()!;
     fs.writeFileSync(
       this.runsettingsFile,
-      `<RunSettings><RunConfiguration><EnvironmentVariables>
-  <DOTNET_MODIFIABLE_ASSEMBLIES>debug</DOTNET_MODIFIABLE_ASSEMBLIES>
-  <DOTNET_STARTUP_HOOKS>${hook}</DOTNET_STARTUP_HOOKS>
-  <IMPACT_HOTPATCH_PIPE>${this.pipeBase}</IMPACT_HOTPATCH_PIPE>
-  <IMPACT_HOTPATCH_DIR>${this.hotDir}</IMPACT_HOTPATCH_DIR>
-</EnvironmentVariables></RunConfiguration></RunSettings>\n`
+      `<RunSettings><RunConfiguration><EnvironmentVariables>\n${runsettingsEnv(env)}\n</EnvironmentVariables></RunConfiguration></RunSettings>\n`
     );
     return true;
   }
@@ -106,6 +117,7 @@ export class HotPatcher {
       DOTNET_STARTUP_HOOKS: this.hookDll,
       IMPACT_HOTPATCH_PIPE: this.pipeBase,
       IMPACT_HOTPATCH_DIR: this.hotDir,
+      ...(this.captureVars ?? {}),
     };
   }
 

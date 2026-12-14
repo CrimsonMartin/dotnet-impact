@@ -121,7 +121,9 @@ export async function mtpListTests(dll: string, cwd: string): Promise<{ code: nu
 export async function mtpRun(
   dll: string,
   cwd: string,
-  signal?: AbortSignal
+  signal?: AbortSignal,
+  /** Extra environment for the test app (the file-capture hook). */
+  env?: Record<string, string>
 ): Promise<{ code: number; stdout: string; stderr: string }> {
-  return exec("dotnet", ["exec", dll], cwd, 10 * 60_000, signal);
+  return exec("dotnet", ["exec", dll], cwd, 10 * 60_000, signal, env);
 }

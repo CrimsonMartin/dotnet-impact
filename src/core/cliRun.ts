@@ -87,6 +87,35 @@ export interface RunReport {
    * checkout's cache with nothing left to recompute. Absent otherwise.
    */
   autoMap?: AutoMapInfo;
+  /**
+   * Changed data files (non-code project inputs) and what file capture made
+   * of each (docs/file-capture.md). Absent when no such file changed or
+   * file capture is off.
+   */
+  dataFiles?: DataFileInfo[];
+}
+
+export interface DataFileInfo {
+  /** Repo-relative, forward slashes. */
+  file: string;
+  /** Test projects narrowed to the classes seen reading the file: project name -> classes run. */
+  narrowed?: Record<string, number>;
+  /** Test projects that ran in full anyway: project name -> why. */
+  fullProjects?: Record<string, string>;
+}
+
+/** The report's dataFiles from a selection's input files (only those file capture had a say on). */
+export function dataFilesOf(affected: Pick<AffectedSet, "inputFiles">): DataFileInfo[] | undefined {
+  const out: DataFileInfo[] = [];
+  for (const i of affected.inputFiles ?? []) {
+    if (!i.narrowed && !i.reasons) continue;
+    out.push({
+      file: i.file,
+      ...(i.narrowed ? { narrowed: i.narrowed } : {}),
+      ...(i.reasons ? { fullProjects: i.reasons } : {}),
+    });
+  }
+  return out.length > 0 ? out : undefined;
 }
 
 export interface AutoMapInfo {
@@ -178,6 +207,12 @@ export function orderedReport(r: RunReport): RunReport {
   if (r.fastPath !== undefined) out.fastPath = r.fastPath;
   if (r.autoMap !== undefined)
     out.autoMap = { action: r.autoMap.action, classes: r.autoMap.classes, durationMs: r.autoMap.durationMs };
+  if (r.dataFiles !== undefined)
+    out.dataFiles = r.dataFiles.map((d) => ({
+      file: d.file,
+      ...(d.narrowed ? { narrowed: d.narrowed } : {}),
+      ...(d.fullProjects ? { fullProjects: d.fullProjects } : {}),
+    }));
   return out as unknown as RunReport;
 }
 
@@ -701,7 +736,8 @@ async function executeRunInner(runner: Runner, opts: ExecuteRunOptions, given?: 
       fastPath: fastPathOf(timing),
       why: fallbackDetail(affected),
     });
-    return autoMap ? { ...report, autoMap } : report;
+    const dataFiles = dataFilesOf(affected);
+    return { ...report, ...(autoMap ? { autoMap } : {}), ...(dataFiles && !report.reason ? { dataFiles } : {}) };
   } finally {
     release();
   }

@@ -12,7 +12,7 @@
 //   dist/npm/out/**.js           compiled CLI + core, no tests/maps/extension
 //   dist/npm/helper*/            helper project sources (built on first use)
 //   dist/npm/out/pi/extension.js the pi extension (`pi install npm:dotnet-impact`)
-//   dist/npm/README.md, LICENSE
+//   dist/npm/README.md, LICENSE, THIRD-PARTY-NOTICES.md
 //
 // Usage:
 //   node scripts/build-npm.mjs [--version <x.y.z>] [--out <dir>]
@@ -142,6 +142,7 @@ for (const rel of copied) {
 
 // --- docs ----------------------------------------------------------------
 fs.copyFileSync(path.join(repo, "LICENSE"), path.join(outDir, "LICENSE"));
+fs.copyFileSync(path.join(repo, "THIRD-PARTY-NOTICES.md"), path.join(outDir, "THIRD-PARTY-NOTICES.md"));
 fs.copyFileSync(path.join(repo, "scripts", "npm", "README.md"), path.join(outDir, "README.md"));
 
 // --- manifest -------------------------------------------------------------
@@ -157,7 +158,7 @@ const pkg = {
   bugs: { url: "https://github.com/CrimsonMartin/dotnet-impact/issues" },
   keywords: ["dotnet", "csharp", "test impact analysis", "affected tests", "pre-commit", "ai agents", "claude code", "pi-package", "xunit", "nunit", "mstest"],
   bin: { impact: "out/cli.js", "dotnet-impact": "out/cli.js" },
-  files: ["out/", ...helpers.map((h) => `${h}/`), "README.md", "LICENSE"],
+  files: ["out/", ...helpers.map((h) => `${h}/`), "README.md", "LICENSE", "THIRD-PARTY-NOTICES.md"],
   engines: { node: rootPkg.engines?.node ?? ">=18" },
   dependencies: rootPkg.dependencies ?? {},
   // pi package manifest (pi docs, packages.md): `pi install npm:dotnet-impact`
