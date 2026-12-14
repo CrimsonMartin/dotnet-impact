@@ -49,7 +49,7 @@ import { ImpactMap } from "./map";
 import { LearnedBindings, learnedSelection, selectLearningTargets } from "./bindings";
 import { collectCsFiles, parseRegistrations, resolveSeeds } from "./registrations";
 import { findBuiltDll, findBuiltDlls, StaticMapper } from "./staticmap";
-import { parseTrx, TestOutcome } from "./trx";
+import { classesWithoutResults, parseTrx, TestOutcome } from "./trx";
 import {
   cacheDirFor,
   classFilter,
@@ -2186,6 +2186,18 @@ export class Runner {
             // Passes are synthesized from the discovery listing; a killed app
             // only proves the failures it printed before it died.
             const outcomes = mtpOutcomes(r.timedOut ? [] : discovered, parsed);
+            // The app runs the whole project, so exit 0 with tests in its
+            // summary covers every selected class. When the listing cannot
+            // name their methods (NUnit, MSTest print display names), that
+            // exit code is the evidence: one class-level result per class
+            // (method === class, as for build-failure skips).
+            const counts = parsed.counts;
+            if (r.code === 0 && !r.timedOut && counts && counts.total > 0) {
+              for (const cls of classesWithoutResults(inv.classes ?? [], outcomes)) {
+                const passed = counts.succeeded > 0;
+                outcomes.push({ classFqn: cls, method: cls, passed, skipped: !passed });
+              }
+            }
             results.push({
               ok: r.code === 0,
               outcomes,
