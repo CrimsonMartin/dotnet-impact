@@ -138,6 +138,24 @@ export async function runCaptureScenario(
   assert.equal(map.code, 0, `build-map --capture failed:\n${map.stdout}\n${map.stderr.slice(-4000)}`);
   step("build-map --capture: exit 0");
   lastStderr = `${map.stdout}\n${map.stderr}`;
+  // Every fixture test passes at "-v1": failing tests in the observation run
+  // mean capture changed results (or the fixture is broken here). Compare
+  // with a plain `dotnet test` of the same build and fail either way.
+  const failingObserved = Number(map.stdout.match(/observed \d+ test\(s\), (\d+) failing/)?.[1] ?? 0);
+  if (failingObserved > 0) {
+    const plain = await new Promise<string>((resolve) => {
+      const child = spawn("dotnet", ["test", path.join("tests", "Cap", "Cap.csproj"), "--logger", "console;verbosity=normal"], { cwd: root, env: { ...process.env } });
+      let out = "";
+      child.stdout.on("data", (d) => (out += d));
+      child.stderr.on("data", (d) => (out += d));
+      child.on("close", () => resolve(out));
+    });
+    throw new Error(
+      `the observation run had ${failingObserved} failing test(s) with capture on\n${map.stdout}\n` +
+        `--- the same tests without capture (dotnet test) ---\n${plain.split("\n").filter((l) => /Passed|Failed|failed|Total|Error|Assert|Expected|Actual/.test(l)).slice(0, 40).join("\n")}\n` +
+        `--- capture files ---\n${captureDump(cacheDirFor(root))}`
+    );
+  }
 
   // Read the store as the CLI left it (the test process shares IMPACT_CACHE_DIR).
   const saved = process.env.IMPACT_CACHE_DIR;
