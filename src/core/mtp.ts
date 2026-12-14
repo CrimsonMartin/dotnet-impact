@@ -50,7 +50,11 @@ export interface MtpRunParse {
  * platform's per-test failure records; the indented lines that follow are the
  * assertion message and stack.
  */
-export function parseMtpRunOutput(stdout: string): MtpRunParse {
+export function parseMtpRunOutput(output: string): MtpRunParse {
+  // The platform colours its console output when it detects a CI service
+  // (GITHUB_ACTIONS, TF_BUILD, ...) even with stdout piped: drop the escape
+  // sequences, or neither the failure lines nor the summary match.
+  const stdout = output.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
   const lines = stdout.split(/\r?\n/);
   const failed: Array<{ fqn: string; message: string }> = [];
   for (let i = 0; i < lines.length; i++) {
