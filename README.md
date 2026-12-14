@@ -146,6 +146,8 @@ Actions workflow: [docs/ci.md](docs/ci.md).
   tests the map doesn't predict. Non-`.cs` and unmapped files fall back to
   project-level selection.
 - `.csproj` / config edits use the project-graph fallback, not the map.
+  Shared build settings (`Directory.Build.props`, `Directory.Packages.props`,
+  `global.json`, ...) rebuild and run every project at or below them.
 - A changed **public/internal signature** takes the rebuild path unless every
   project that consumes it is already in the hot-patch session (has a
   baseline from an earlier build). With all consumers present the engine

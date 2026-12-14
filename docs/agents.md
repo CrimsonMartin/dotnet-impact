@@ -135,7 +135,10 @@ writes two things:
 `impact hook claude-code` reads the hook input Claude Code writes to stdin
 and does nothing unless `tool_input.file_path` is a `.cs`, `.csproj`,
 `.props`, `.targets`, `.sln` or `.slnx` file inside a git repository and
-under a .NET project or solution, or a `.razor`, `.cshtml`,
+under a .NET project or solution, a build settings file
+(`Directory.Build.props`/`.targets`/`.rsp`, `Directory.Packages.props`,
+`global.json`, `nuget.config`, `.editorconfig`, `.globalconfig`) with a .NET
+project or solution at or below it, or a `.razor`, `.cshtml`,
 `.resx`, `.config`, `.json` or `.xml` file inside a .NET project (not
 under `bin/`, `obj/`, `node_modules/`, `packages/` or `.vs/`, content not
 in a dot directory, and not a JavaScript toolchain file such as
@@ -202,7 +205,9 @@ What it does:
 
 - **After edits.** When pi's `edit` or `write` tool changes a `.cs`,
   `.csproj`, `.props`, `.targets`, `.sln` or `.slnx` file that is inside a
-  git repository and under a .NET project or solution, or a `.razor`,
+  git repository and under a .NET project or solution, a build settings
+  file such as `Directory.Build.props`, `Directory.Packages.props` or
+  `global.json` (the same list as the Claude Code hook), or a `.razor`,
   `.cshtml`, `.resx`, `.config`, `.json` or `.xml` file under a .NET project
   (with the same exclusions as the Claude Code hook), the file is queued.
   When the assistant message's tool calls have all finished (pi's

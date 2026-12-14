@@ -26,12 +26,15 @@ import {
 import { mtpListTests, mtpOutcomes, mtpRun, parseMtpRunOutput } from "./mtp";
 import {
   affectedTestProjects,
+  buildFilesDetail,
   buildProjectGraph,
+  dependentTestProjects,
   ProjectGraph,
   ProjectInfo,
+  projectFingerprints,
   projectForFile,
-  sourceFingerprints,
-  sourceStamp,
+  projectStamp,
+  projectsUsingBuildFile,
   stampNewestMs,
   testProjects,
 } from "./projects";
@@ -56,6 +59,13 @@ import { SeedReport, seedDisabledByEnv, seedFromSibling, sweepOrphanSiblings } f
 
 export { parseTrx } from "./trx";
 export type { TestOutcome } from "./trx";
+
+/**
+ * Fingerprinted files a NuGet restore reads (repo-relative): project and
+ * MSBuild files (PackageReference, PackageVersion in Directory.Packages.props),
+ * msbuild switches, SDK and package source settings, lock files.
+ */
+const RESTORE_INPUT_RE = /(\.(csproj|fsproj|vbproj|props|targets|rsp)|(^|\/)(global\.json|nuget\.config|packages\.lock\.json))$/i;
 
 /**
  * Build-diagnostics stream for the host: `set` replaces a project's
@@ -88,6 +98,13 @@ export interface AffectedSet {
   changedFiles: string[];
   /** Owning test project (repo-relative csproj) for classes not yet in the map. */
   classOwners?: Record<string, string>;
+  /**
+   * Changed shared MSBuild inputs (repo-relative: Directory.Build.props,
+   * Directory.Packages.props, global.json, an imported .props, ...) that
+   * put projects into fallbackProjects (projects.ts projectsUsingBuildFile).
+   * Absent when there are none.
+   */
+  buildFiles?: string[];
 }
 
 
@@ -166,7 +183,8 @@ export class Runner {
   /** Test seam: replaces the per-project msbuild invocation in minimalBuild. */
   msbuildImpl?: (
     csprojShadowAbs: string,
-    binlog: string
+    binlog: string,
+    restore?: boolean
   ) => Promise<{ code: number; stdout?: string; stderr?: string }>;
   /**
    * When the last overlay sync started. Stamps are read from the REAL repo but
@@ -349,8 +367,13 @@ export class Runner {
       }
       return failed;
     }
-    const plainBuild = (target: string) =>
-      exec("dotnet", ["build", target, "--nologo", "--verbosity", "quiet"], this.shadow!.dir);
+    // A plain build restores: record that for what it built (see restoreToken).
+    const plainBuild = async (target: string, built: ProjectInfo[]) => {
+      const res = await exec("dotnet", ["build", target, "--nologo", "--verbosity", "quiet"], this.shadow!.dir);
+      if (res.code === 0) this.recordRestored(built);
+      return res;
+    };
+    const closureOf = (p: ProjectInfo) => referenceClosure(this.projectGraph(), [p]);
 
     if (fs.existsSync(path.join(cacheDirFor(this.repoRoot), "own-stamps.json"))) {
       opts.onPhase?.(`checking builds of ${dirty.length} changed test project${dirty.length === 1 ? "" : "s"}`);
@@ -363,14 +386,14 @@ export class Runner {
       let slnOk = false;
       if (sln && dirty.length > 1) {
         opts.onPhase?.(`building solution ${sln}`);
-        slnOk = (await plainBuild(path.join(this.shadow!.dir, sln))).code === 0;
+        slnOk = (await plainBuild(path.join(this.shadow!.dir, sln), [...this.projectGraph().projects.values()])).code === 0;
       }
       if (!slnOk) {
         let n = 0;
         for (const d of dirty) {
           if (cancelled()) break;
           opts.onPhase?.(`building ${d.p.name} (${++n}/${dirty.length})`);
-          await plainBuild(this.shadowPath(d.p.csproj));
+          await plainBuild(this.shadowPath(d.p.csproj), closureOf(d.p));
         }
       }
     }
@@ -378,7 +401,7 @@ export class Runner {
       if (cancelled()) break;
       if (failed.has(d.rel) || this.findTestDlls(d.rel).length > 0) continue;
       opts.onPhase?.(`building ${d.p.name}`);
-      await plainBuild(this.shadowPath(d.p.csproj));
+      await plainBuild(this.shadowPath(d.p.csproj), closureOf(d.p));
     }
     return failed;
   }
@@ -432,7 +455,7 @@ export class Runner {
     const dirty: Array<{ p: ProjectInfo; rel: string; stamp: string }> = [];
     for (const p of projects) {
       const rel = toRepoRelative(this.repoRoot, p.csproj);
-      const stamp = sourceStamp(p.dir); // real repo is the source of truth
+      const stamp = projectStamp(p); // real repo is the source of truth
       const cached = cache.projects[rel];
       // A metadata-only row is good enough for a fast caller; an authoritative
       // caller re-lists it.
@@ -597,7 +620,7 @@ export class Runner {
       const row = cache.projects[rel];
       // Sources moved since the metadata listing: that row is already dead,
       // the next discoverAll() re-lists the project.
-      if (row?.unconfirmed && row.stamp === sourceStamp(p.dir)) pending.push({ p, rel, stamp: row.stamp });
+      if (row?.unconfirmed && row.stamp === projectStamp(p)) pending.push({ p, rel, stamp: row.stamp });
     }
     if (pending.length === 0 || opts.signal?.aborted) return null;
 
@@ -729,7 +752,7 @@ export class Runner {
 
   private currentFingerprints(): Map<string, string> {
     const current = new Map<string, string>();
-    for (const p of this.projectGraph().projects.values()) sourceFingerprints(this.repoRoot, p.dir, current);
+    for (const p of this.projectGraph().projects.values()) projectFingerprints(this.repoRoot, p, current);
     return current;
   }
 
@@ -806,6 +829,18 @@ export class Runner {
     }
 
     const fallback = new Map<string, ProjectInfo>();
+    // Shared MSBuild inputs (a Directory.Build.props next to the solution, a
+    // Directory.Packages.props, global.json, an imported .props): no project
+    // owns them, but they change the build of every project they apply to,
+    // so those projects' tests run in full. Their freshness stamps include
+    // these files (ProjectInfo.buildInputs), so the build recompiles them.
+    const buildFiles: string[] = [];
+    for (const f of rel) {
+      const users = projectsUsingBuildFile(graph, path.join(this.repoRoot, f));
+      if (!users || users.length === 0) continue;
+      buildFiles.push(f);
+      for (const p of dependentTestProjects(graph, users)) fallback.set(p.csproj.toLowerCase(), p);
+    }
     for (const f of unknownFiles) {
       if (!FALLBACK_FILE_RE.test(f)) continue;
       const abs = path.join(this.repoRoot, f);
@@ -823,7 +858,12 @@ export class Runner {
     const filteredClasses = classes.filter(
       (c) => !fallbackRel.has((this.map.entry(c)?.csproj ?? "").toLowerCase())
     );
-    return { classes: filteredClasses, fallbackProjects: [...fallback.values()], changedFiles: rel };
+    return {
+      classes: filteredClasses,
+      fallbackProjects: [...fallback.values()],
+      changedFiles: rel,
+      ...(buildFiles.length > 0 ? { buildFiles } : {}),
+    };
   }
 
   /** Class FQNs that failed in the previous run, for failure-first ordering. */
@@ -885,7 +925,7 @@ export class Runner {
     const key = path.resolve(info.csproj).toLowerCase();
     let fp = this.fingerprintMemo.get(key);
     if (!fp) {
-      fp = sourceFingerprints(this.repoRoot, info.dir);
+      fp = projectFingerprints(this.repoRoot, info);
       this.fingerprintMemo.set(key, fp);
     }
     return fp;
@@ -1115,8 +1155,21 @@ export class Runner {
     }
     const newStamps: Record<string, string> = {};
     for (const info of relevant.values()) {
-      newStamps[toRepoRelative(this.repoRoot, info.csproj)] = sourceStamp(info.dir);
+      newStamps[toRepoRelative(this.repoRoot, info.csproj)] = projectStamp(info);
     }
+    // What NuGet restored each project's assets from (see restoreToken). The
+    // per-project build runs with -restore:false for speed, and a build with
+    // stale assets compiles and runs against the PREVIOUS package versions:
+    // a Directory.Packages.props bump would go green on the old package.
+    const restoreStamps = this.readRestoreStamps();
+    const newRestore = new Map<string, { token: string; newest: number }>();
+    for (const info of relevant.values()) {
+      newRestore.set(toRepoRelative(this.repoRoot, info.csproj), this.restoreToken(info));
+    }
+    const needsRestore = (info: ProjectInfo): boolean => {
+      const rel = toRepoRelative(this.repoRoot, info.csproj);
+      return restoreStamps[rel] !== newRestore.get(rel)!.token;
+    };
     // Read once per project, and again after this run builds it.
     const surfaces = new Map<string, string>();
     const referenceSurfaces = (info: ProjectInfo): Record<string, string> => {
@@ -1133,6 +1186,10 @@ export class Runner {
     const needsBuild = (info: ProjectInfo): boolean => {
       const rel = toRepoRelative(this.repoRoot, info.csproj);
       if (stamps[rel] !== newStamps[rel]) return true;
+      // Restore inputs of a referenced project moved (a package bump in a
+      // library's csproj): this project's assets and output dir carry the
+      // library's packages too.
+      if (needsRestore(info)) return true;
       const compiledAgainst = refStamps[rel];
       if (!compiledAgainst) return true;
       const now = referenceSurfaces(info);
@@ -1186,9 +1243,11 @@ export class Runner {
       const surfacesSeen = referenceSurfaces(info); // what this compile is about to reference
       // The binlog is the hot-patch baseline material for this project.
       const binlog = path.join(binlogDir, info.name + ".binlog");
+      const restore = needsRestore(info);
+      if (restore) this.logSink(`minimal build: restoring ${info.name} (package or MSBuild settings changed)`);
       this.markBuildInFlight([relKey]);
       const res = this.msbuildImpl
-        ? await this.msbuildImpl(this.shadowPath(info.csproj), binlog)
+        ? await this.msbuildImpl(this.shadowPath(info.csproj), binlog, restore)
         : await exec(
             "dotnet",
             [
@@ -1196,7 +1255,7 @@ export class Runner {
               this.shadowPath(info.csproj),
               "-t:Build",
               "-p:BuildProjectReferences=false",
-              "-restore:false",
+              restore ? "-restore" : "-restore:false",
               "-nologo",
               "-v:q",
               `-bl:${binlog}`,
@@ -1235,6 +1294,10 @@ export class Runner {
       } else {
         delete stamps[relKey];
       }
+      // Same guard for the restore token: only a restore that saw every input.
+      const r = newRestore.get(relKey)!;
+      if (r.newest < this.syncedAtMs) restoreStamps[relKey] = r.token;
+      else delete restoreStamps[relKey];
       refStamps[relKey] = surfacesSeen;
       surfaces.delete(relKey);
       built.push({ info, relKey, binlog });
@@ -1290,7 +1353,67 @@ export class Runner {
     fs.mkdirSync(path.dirname(stampsPath), { recursive: true });
     fs.writeFileSync(stampsPath, JSON.stringify(stamps));
     fs.writeFileSync(refStampsPath, JSON.stringify(refStamps));
+    this.writeRestoreStamps(restoreStamps);
     return true;
+  }
+
+  private restoreStampsPath(): string {
+    return path.join(cacheDirFor(this.repoRoot), "restore-stamps.json");
+  }
+
+  private readRestoreStamps(): Record<string, string> {
+    try {
+      return JSON.parse(fs.readFileSync(this.restoreStampsPath(), "utf8"));
+    } catch {
+      return {}; // fresh: the first minimal build of each project restores once
+    }
+  }
+
+  private writeRestoreStamps(stamps: Record<string, string>): void {
+    try {
+      fs.mkdirSync(path.dirname(this.restoreStampsPath()), { recursive: true });
+      fs.writeFileSync(this.restoreStampsPath(), JSON.stringify(stamps));
+    } catch {
+      /* best-effort: a missing row costs one restore */
+    }
+  }
+
+  /**
+   * What a project's NuGet restore depends on, over its reference closure
+   * (restore resolves the packages of referenced projects too): the csproj
+   * files and every MSBuild file, rsp, global.json and nuget.config among
+   * their fingerprinted sources and shared build inputs. `newest` is the
+   * newest of their mtimes, for the post-sync guard.
+   */
+  private restoreToken(info: ProjectInfo): { token: string; newest: number } {
+    const entries: string[] = [];
+    let newest = 0;
+    for (const p of referenceClosure(this.projectGraph(), [info])) {
+      for (const [file, fp] of this.fingerprintsOf(p)) {
+        if (!RESTORE_INPUT_RE.test(file)) continue;
+        entries.push(`${file}=${fp}`);
+        const m = Number(fp.split(":")[0]);
+        if (m > newest) newest = m;
+      }
+    }
+    const token = crypto.createHash("sha1").update([...new Set(entries)].sort().join("\n")).digest("hex").slice(0, 16);
+    return { token, newest };
+  }
+
+  /**
+   * After a build that restored (a plain `dotnet build`): the projects'
+   * assets now match their restore inputs as fingerprinted at the sync, so
+   * the next minimal build need not restore them again.
+   */
+  private recordRestored(projects: ProjectInfo[]): void {
+    const stamps = this.readRestoreStamps();
+    for (const info of projects) {
+      const rel = toRepoRelative(this.repoRoot, info.csproj);
+      const r = this.restoreToken(info);
+      if (r.newest < this.syncedAtMs) stamps[rel] = r.token;
+      else delete stamps[rel];
+    }
+    this.writeRestoreStamps(stamps);
   }
 
   /**
@@ -1524,6 +1647,8 @@ export class Runner {
     const outcomes: TestOutcome[] = [];
     let output = "";
     let ok = true;
+    const why = buildFilesDetail(affected.buildFiles);
+    if (why) this.logSink(why);
 
     // Group mapped classes by owning test project.
     const byProject = new Map<string, string[]>();
@@ -2175,7 +2300,9 @@ export class Runner {
     // Looked at before anything compiles: what this build is about to turn
     // into dlls (see builtSources).
     for (const info of this.projectsFeeding(allRels)) this.fingerprintsOf(info);
+    let fullBuild = false;
     if (!(await this.minimalBuild(allRels, signal))) {
+      fullBuild = true;
       for (const rel of allRels) {
         if (signal?.aborted) break;
         this.markBuildInFlight(this.relClosure(rel));
@@ -2216,7 +2343,9 @@ export class Runner {
       // A test project that built, built its whole closure; one that failed
       // says nothing about the projects it shares with the others.
       const failed = new Set(failedRels);
-      this.recordBuiltSources(this.projectsFeeding([...allRels].filter((rel) => !failed.has(rel))));
+      const builtOk = this.projectsFeeding([...allRels].filter((rel) => !failed.has(rel)));
+      this.recordBuiltSources(builtOk);
+      if (fullBuild) this.recordRestored(builtOk);
     }
     return { ok, output, failedRels };
   }
@@ -2625,7 +2754,7 @@ export class Runner {
     const shadowStamps = () => {
       const st: Record<string, string> = {};
       for (const p of graph.projects.values())
-        st[toRepoRelative(this.repoRoot, p.csproj)] = sourceStamp(this.shadowPath(p.dir));
+        st[toRepoRelative(this.repoRoot, p.csproj)] = projectStamp(p, (f) => this.shadowPath(f));
       return st;
     };
     const recordBuildStamp = (stamps: Record<string, string>) => {
@@ -2686,7 +2815,10 @@ export class Runner {
       );
       builtOk = res.code === 0;
       if (!builtOk && !ctrl.signal.aborted) failed.push(`solution build: ${sln}`);
-      if (builtOk) recordBuildStamp(stampsBefore);
+      if (builtOk) {
+        recordBuildStamp(stampsBefore);
+        this.recordRestored([...graph.projects.values()]);
+      }
     }
     if (!builtOk) {
       let built = 0;

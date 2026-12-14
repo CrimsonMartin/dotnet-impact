@@ -56,6 +56,7 @@ const BUILD_STATE_FILES = [
   "baseline-dlls.json",
   "build-stamp.json",
   "own-stamps.json",
+  "restore-stamps.json",
   "overlay-manifest.json",
 ];
 

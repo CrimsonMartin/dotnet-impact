@@ -5,7 +5,7 @@ import type { BuildDiagnostic } from "./buildDiagnostics";
 import { cliChangeSet } from "./changeset";
 import { locateClasses, locateMethod, stripNesting } from "./locate";
 import { waitForShadowLock } from "./lock";
-import { testProjects } from "./projects";
+import { buildFilesDetail, testProjects } from "./projects";
 import type { AffectedSet, DiagnosticsEvent, RunResult, Runner } from "./runner";
 import { seedDisabledByEnv } from "./siblings";
 import { failureLocation, TestOutcome } from "./trx";
@@ -663,7 +663,7 @@ async function executeRunInner(runner: Runner, opts: ExecuteRunOptions, given?: 
     progress(
       `running ${affected.classes.length} mapped test classes` +
         (affected.fallbackProjects.length
-          ? ` + ${affected.fallbackProjects.length} full project(s) (unmapped files)`
+          ? ` + ${affected.fallbackProjects.length} full project(s) (${affected.buildFiles ? "shared MSBuild settings changed" : "unmapped files"})`
           : "")
     );
     // prepare() has no signal: on abort stop waiting, but give its git work
@@ -699,6 +699,7 @@ async function executeRunInner(runner: Runner, opts: ExecuteRunOptions, given?: 
     const report = reportFrom(runner, result, affected.changedFiles, collectBuildErrors(diagnostics, repoRoot), shadow.dir, {
       aborted: signal?.aborted === true ? abortCode(signal) : undefined,
       fastPath: fastPathOf(timing),
+      why: buildFilesDetail(affected.buildFiles),
     });
     return autoMap ? { ...report, autoMap } : report;
   } finally {
@@ -712,7 +713,7 @@ function reportFrom(
   changedFiles: string[],
   buildErrors: RunBuildError[],
   shadowDir: string,
-  extra: { aborted?: NotVerifiedReason; fastPath?: RunReport["fastPath"] }
+  extra: { aborted?: NotVerifiedReason; fastPath?: RunReport["fastPath"]; why?: string }
 ): RunReport {
   const failed = result.outcomes.filter((o) => !o.passed && !o.skipped);
   const skipped = result.outcomes.filter((o) => o.skipped);
@@ -754,5 +755,8 @@ function reportFrom(
   } else {
     r.status = "passed";
   }
+  // Why whole projects ran (a shared MSBuild file changed), unless the
+  // detail already carries the tail of a failed test run.
+  if (extra.why && r.detail === undefined) r.detail = extra.why;
   return r;
 }

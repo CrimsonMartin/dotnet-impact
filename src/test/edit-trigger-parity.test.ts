@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { test } from "node:test";
 import { claudeCodeHook, HookRunReport, RunImpact } from "../core/cliHook";
-import { cachedEditFilterDeps, EDIT_EXTENSIONS, EDIT_WATCH_GLOB, editTarget, shouldRunFor } from "../core/editKinds";
+import { BUILD_SETTINGS_NAMES, cachedEditFilterDeps, EDIT_EXTENSIONS, EDIT_WATCH_GLOB, editTarget, shouldRunFor } from "../core/editKinds";
 import { ExternalChangeBatcher, startupTriggers } from "../core/externalWatch";
 import { PiImpactSession } from "../core/piImpact";
 
@@ -54,6 +54,19 @@ const TABLE: Array<[string, boolean, string]> = [
   ["Shop.slnx", true, "solution (slnx)"],
   ["tests/Lib.Tests/CartTests.cs", true, "test source"],
   [".build/Tools.cs", true, "code in a dot directory under the solution"],
+  // build settings files: read by MSBuild, the SDK or NuGet from every directory above a project
+  ["Directory.Build.targets", true, "MSBuild targets next to the solution"],
+  ["Directory.Packages.props", true, "central package versions"],
+  ["Directory.Build.rsp", true, "msbuild switches"],
+  ["global.json", true, "SDK settings next to the solution (json outside every project)"],
+  ["nuget.config", true, "package sources"],
+  ["NuGet.Config", true, "package sources, other spelling"],
+  [".editorconfig", true, "analyzer severities"],
+  ["src/.editorconfig", true, "analyzer severities above projects"],
+  [".globalconfig", true, "global analyzer config"],
+  ["src/Lib/Directory.Build.props", true, "nested MSBuild settings in a project"],
+  ["src/Lib/obj/Directory.Build.props", false, "settings name under obj"],
+  ["node_modules/x/global.json", false, "settings name under node_modules"],
   // content in a project
   ["src/Web/appsettings.json", true, "json in a project"],
   ["src/Web/appsettings.Development.json", true, "json in a project"],
@@ -154,9 +167,50 @@ function isInsideRoot(abs: string, root: string): boolean {
 }
 
 test("the editor's watcher glob covers exactly the kinds the decision accepts", () => {
-  assert.equal(EDIT_WATCH_GLOB, `**/*.{${EDIT_EXTENSIONS.map((e) => e.slice(1)).join(",")}}`);
-  for (const ext of ["cs", "csproj", "props", "targets", "sln", "slnx", "razor", "cshtml", "resx", "config", "json", "xml"]) {
+  assert.equal(EDIT_WATCH_GLOB, `**/*.{${[...EDIT_EXTENSIONS, ".rsp", ".editorconfig", ".globalconfig"].map((e) => e.slice(1)).join(",")}}`);
+  const exts = ["cs", "csproj", "props", "targets", "sln", "slnx", "razor", "cshtml", "resx", "config", "json", "xml"];
+  // Build settings names: `*.editorconfig` matches `.editorconfig` (`*` matches the empty name).
+  for (const ext of [...exts, "rsp", "editorconfig", "globalconfig"]) {
     assert.ok(EDIT_WATCH_GLOB.includes(`,${ext},`) || EDIT_WATCH_GLOB.includes(`{${ext},`) || EDIT_WATCH_GLOB.includes(`,${ext}}`), ext);
+  }
+  for (const name of BUILD_SETTINGS_NAMES) {
+    const ext = name.slice(name.lastIndexOf(".") + 1).toLowerCase();
+    assert.ok(EDIT_WATCH_GLOB.toLowerCase().match(new RegExp(`[{,]${ext}[,}]`)), name);
+  }
+});
+
+test("a build settings file above every project and solution counts when a project sits below it", () => {
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "impact-parity-below-")));
+  const root = path.join(base, "repo");
+  const files: Record<string, string> = {
+    ".git/HEAD": "ref: refs/heads/main\n",
+    "src/Shop.sln": "",
+    "src/area/Lib/Lib.csproj": "<Project />",
+    "build/common.props": "<Project />",
+    "docs/readme.md": "",
+  };
+  for (const [rel, text] of Object.entries(files)) {
+    fs.mkdirSync(path.dirname(path.join(root, rel)), { recursive: true });
+    fs.writeFileSync(path.join(root, rel), text);
+  }
+  try {
+    const cases: Array<[string, boolean, string]> = [
+      ["global.json", true, "solution one level down"],
+      [".editorconfig", true, "solution one level down"],
+      ["Directory.Packages.props", true, "solution one level down"],
+      ["build/common.props", true, "MSBuild file outside every project: any project may import it"],
+      ["docs/global.json", false, "no project or solution at or below it"],
+      ["docs/.editorconfig", false, "no project or solution at or below it"],
+      ["docs/data.json", false, "content outside every project"],
+    ];
+    const cached = cachedEditFilterDeps({}, 5000);
+    for (const [rel, want, why] of cases) {
+      const abs = path.join(root, rel);
+      assert.equal(shouldRunFor(abs), want, `${rel} (${why})`);
+      assert.equal(shouldRunFor(abs, cached), want, `${rel} cached (${why})`);
+    }
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
   }
 });
 

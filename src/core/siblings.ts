@@ -31,7 +31,7 @@ import * as path from "path";
 import { probeSource, readCacheMeta, removeOrphanCache, shadowCommonDir } from "./cachePrune";
 import { acquireFileLock } from "./lock";
 import type { ImpactMapData, MapEntry } from "./map";
-import { buildProjectGraph, ProjectGraph, ProjectInfo, sourceStamp, testProjects } from "./projects";
+import { buildProjectGraph, ProjectGraph, ProjectInfo, projectStamp, testProjects } from "./projects";
 import { cacheDirFor, cacheRoot, git, gitCommonDirSync, parseStatusZ, toRepoRelative } from "./util";
 import { isOverlaySkippedPath } from "./worktree";
 
@@ -733,19 +733,24 @@ async function seedDiscovery(
     const rel = toRepoRelative(repoRoot, p.csproj);
     const row = theirs.projects[rel];
     if (!row || !Array.isArray(row.methods) || row.methods.length === 0) continue;
-    const dirs = projectClosure(graph, p).map((q) => key(toRepoRelative(repoRoot, q.dir)));
+    const closure = projectClosure(graph, p);
+    const dirs = closure.map((q) => key(toRepoRelative(repoRoot, q.dir)));
+    // Shared MSBuild inputs (Directory.Build.props, ...) count like the
+    // project's own files: a different one can change the test list.
+    const inputs = new Set(closure.flatMap((q) => (q.buildInputs ?? []).map((f) => key(toRepoRelative(repoRoot, f)))));
     let touched = false;
     for (const d of diff) {
-      if (dirs.some((dir) => dir === "" || d.startsWith(`${dir}/`))) {
+      if (inputs.has(d) || dirs.some((dir) => dir === "" || d.startsWith(`${dir}/`))) {
         touched = true;
         break;
       }
     }
     if (touched) continue;
     // The row must still describe the sibling's files as they are now.
-    const relDir = path.relative(repoRoot, p.dir);
-    if (row.stamp !== sourceStamp(path.join(sib.repoRoot, relDir))) continue;
-    projects[rel] = { ...row, stamp: sourceStamp(p.dir) };
+    const sibRoot = sib.repoRoot;
+    const inSibling = (f: string) => path.join(sibRoot, path.relative(repoRoot, f));
+    if (row.stamp !== projectStamp(p, inSibling)) continue;
+    projects[rel] = { ...row, stamp: projectStamp(p) };
   }
   const n = Object.keys(projects).length;
   if (n > 0) writeJsonAtomic(file, { version: 3, projects });

@@ -1,7 +1,7 @@
 import * as crypto from "crypto";
 import * as fs from "fs";
 import * as path from "path";
-import { ProjectGraph, ProjectInfo, sourceFingerprints, sourceStamp, stampNewestMs } from "./projects";
+import { ProjectGraph, ProjectInfo, projectFingerprints, projectStamp, stampNewestMs } from "./projects";
 import { findBuiltDll } from "./staticmap";
 import { cacheDirFor, toRepoRelative } from "./util";
 
@@ -153,7 +153,7 @@ export function reusableBuild(args: {
     const complog = binlogs[rel] && fs.existsSync(binlogs[rel]) ? binlogs[rel] : undefined;
 
     // (1) sources unchanged since that build.
-    const now = sourceStamp(info.dir);
+    const now = projectStamp(info);
     if (now !== built) {
       const dirRel = toRepoRelative(repoRoot, info.dir);
       const savedHere = [...exempt].filter((f) => dirRel === "" || dirRel === "." || f.startsWith(dirRel + "/"));
@@ -167,7 +167,7 @@ export function reusableBuild(args: {
         return { ok: false, reason: `${info.name}: files added, removed or moved since its last shadow build` };
       }
       const builtNewest = stampNewestMs(built);
-      for (const [file, fp] of sourceFingerprints(repoRoot, info.dir)) {
+      for (const [file, fp] of projectFingerprints(repoRoot, info)) {
         if (exempt.has(file)) continue;
         if (Number(fp.split(":")[0]) > builtNewest) {
           return { ok: false, reason: `${info.name}: ${path.basename(file)} changed since its last shadow build` };

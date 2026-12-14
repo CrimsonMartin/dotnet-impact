@@ -65,7 +65,14 @@ the uncommitted part only.
 
 Build outputs (`bin/`, `obj/`) never drive selection. Unmapped source and
 project files make the test projects that reference them run in full
-(`fallbackProjects`).
+(`fallbackProjects`). So do shared MSBuild inputs that no project directory
+contains: a `Directory.Build.props`/`.targets`/`.rsp`,
+`Directory.Packages.props`, `global.json`, `nuget.config`, `.editorconfig` or
+`.globalconfig` applies to every project at or below its directory, a
+`.props`/`.targets` outside every project to every project, and a file a
+project imports by a relative path to that project. Those projects are
+rebuilt (restoring first when package or MSBuild settings changed) and the
+test projects that depend on them run in full.
 
 ## `impact run`
 
@@ -228,12 +235,12 @@ line. This holds for every outcome, including usage errors (`reason:
 | `schema` | `1`. Fields may be added within a schema version. Anything incompatible bumps it. |
 | `status` | `passed`, `failed`, `build-failed`, `nothing-affected` or `not-verified` |
 | `reason` | only when `not-verified`: one of the codes in the table above |
-| `detail` | optional human sentence (why it is not verified, what "nothing affected" meant, or the tail of a test run that failed without a failing test) |
+| `detail` | optional human sentence (why it is not verified, what "nothing affected" meant, the tail of a test run that failed without a failing test, or which shared MSBuild/SDK settings change made whole projects run) |
 | `summary` | `passed`, `failed`, `skipped` test counts and `durationMs` of the whole command |
 | `failures` | `test` (as the framework names it, theory arguments included), `class`, `message`, plus `file`/`line` when known |
 | `buildErrors` | `file`, `line`, `column` (1-based; 0 for project-level errors with no span), `code`, `message` |
 | `ranClasses` | mapped test classes selected |
-| `fallbackProjects` | test projects run in full because changed files aren't mapped |
+| `fallbackProjects` | test projects run in full because changed files aren't mapped, or because a shared MSBuild/SDK settings file they build with changed |
 | `changedFiles` | the change set, repo-relative |
 | `fastPath` | `hit`, `miss` or `off` (whether the run was hot-patched). An in-process run reports `off`; a run served by `impact serve` reports any of them. It is absent when nothing was built. |
 | `autoMap` | only when this run created the checkout's impact map first: `{ "action": "built" \| "seeded", "classes": <test classes in the map>, "durationMs": <time of the map step> }`. `seeded` means a sibling checkout's map was taken over with nothing left to recompute. |

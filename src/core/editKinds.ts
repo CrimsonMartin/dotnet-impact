@@ -1,6 +1,9 @@
 import * as fs from "fs";
 import * as path from "path";
+import { BUILD_SETTINGS_NAMES, isBuildSettingsFile } from "./projects";
 import { cacheRoot } from "./util";
+
+export { BUILD_SETTINGS_NAMES, isBuildSettingsFile };
 
 /**
  * Which edited files can change test outcomes: the one list the runner's
@@ -26,8 +29,23 @@ export const CONTENT_EXTENSIONS = [".razor", ".cshtml", ".resx", ".config", ".js
 /** Every extension whose edit an entry point hands to a run. */
 export const EDIT_EXTENSIONS = [...CODE_EXTENSIONS, ...SOLUTION_EXTENSIONS, ...CONTENT_EXTENSIONS];
 
-/** The editor's file watcher glob: every extension the decision can accept (shouldRunFor filters the rest). */
-export const EDIT_WATCH_GLOB = `**/*.{${EDIT_EXTENSIONS.map((e) => e.slice(1)).join(",")}}`;
+/**
+ * Build settings files (projects.ts BUILD_SETTINGS_NAMES: Directory.Build.props/
+ * .targets/.rsp, Directory.Packages.props, global.json, nuget.config,
+ * .editorconfig, .globalconfig) count as code wherever a .NET project sits at
+ * or below them: MSBuild, the SDK and NuGet read them from every directory
+ * above a project, and the runner rebuilds and runs every project they apply to.
+ */
+const BUILD_SETTINGS_EXTENSIONS = [
+  ...new Set(BUILD_SETTINGS_NAMES.map((n) => n.slice(n.lastIndexOf(".")).toLowerCase())),
+].filter((e) => !EDIT_EXTENSIONS.includes(e));
+
+/**
+ * The editor's file watcher glob: every extension the decision can accept
+ * (shouldRunFor filters the rest), plus the extensions of the build settings
+ * names (`*.editorconfig` matches `.editorconfig`).
+ */
+export const EDIT_WATCH_GLOB = `**/*.{${[...EDIT_EXTENSIONS, ...BUILD_SETTINGS_EXTENSIONS].map((e) => e.slice(1)).join(",")}}`;
 
 /** Unmapped changed files that justify project-level fallback runs (runner.ts). */
 export const FALLBACK_FILE_RE = new RegExp(
@@ -59,7 +77,7 @@ export type EditKind = "code" | "content";
 export function editKind(file: string, root?: string): EditKind | undefined {
   const ext = path.extname(file).toLowerCase();
   const kind: EditKind | undefined =
-    CODE_EXTENSIONS.includes(ext) || SOLUTION_EXTENSIONS.includes(ext)
+    isBuildSettingsFile(file) || CODE_EXTENSIONS.includes(ext) || SOLUTION_EXTENSIONS.includes(ext)
       ? "code"
       : CONTENT_EXTENSIONS.includes(ext)
         ? "content"
@@ -87,6 +105,13 @@ export interface EditFilterDeps {
   underProject?: (file: string, root: string) => boolean;
   /** Project content: under a project file (default inDotnetProject). */
   inProject?: (file: string, root: string) => boolean;
+  /**
+   * Shared MSBuild inputs (build settings files, .props/.targets): a project
+   * or solution sits at or below the directory they apply to (default
+   * dotnetBelow: the file's directory for a build settings file, the
+   * repository root for other MSBuild files).
+   */
+  projectBelow?: (file: string, root: string) => boolean;
   /** impact's cache root, whose shadow worktrees are never edits (default util.cacheRoot). */
   cacheRoot?: () => string;
 }
@@ -121,9 +146,15 @@ export function editTarget(file: string, deps: EditFilterDeps = {}): EditTarget 
   if (!kind) return undefined;
   const ok =
     kind === "code"
-      ? (deps.underProject ?? underDotnetProject)(file, root)
+      ? (deps.underProject ?? underDotnetProject)(file, root) ||
+        (isSharedMsbuildName(file) && (deps.projectBelow ?? dotnetBelow)(file, root))
       : (deps.inProject ?? inDotnetProject)(file, root);
   return ok ? { root, kind } : undefined;
+}
+
+/** Build settings files and .props/.targets: MSBuild inputs that can apply to projects elsewhere in the tree. */
+function isSharedMsbuildName(file: string): boolean {
+  return isBuildSettingsFile(file) || /\.(props|targets)$/i.test(file);
 }
 
 /** Whether an edit to `file` should start a run (editTarget). */
@@ -160,6 +191,7 @@ export function cachedEditFilterDeps(
     repoRootOf: (file) => rootOf(file, ""),
     underProject: memo(deps.underProject ?? underDotnetProject),
     inProject: memo(deps.inProject ?? inDotnetProject),
+    projectBelow: memo(deps.projectBelow ?? dotnetBelow),
     cacheRoot: deps.cacheRoot,
   };
 }
@@ -226,4 +258,32 @@ export function underDotnetProject(file: string, root: string, readdir: (dir: st
  */
 export function inDotnetProject(file: string, root: string, readdir: (dir: string) => string[] = safeReaddir): boolean {
   return underAncestorWith(file, root, PROJECT_ONLY, readdir);
+}
+
+/**
+ * Whether a .NET project or solution sits at or below the directory a shared
+ * MSBuild input applies to (the file's own directory for a build settings
+ * file such as a global.json next to `src/`, the repository root for other
+ * .props/.targets files, which a project anywhere may import). Looks at most
+ * `depth` directory levels down, skipping build output, package and dot
+ * directories: a few readdirs, cached by the caller per directory.
+ */
+export function dotnetBelow(
+  file: string,
+  root: string,
+  readdir: (dir: string) => string[] = safeReaddir,
+  depth = 3
+): boolean {
+  const start = isBuildSettingsFile(file) ? path.dirname(path.resolve(file)) : path.resolve(root);
+  const walk = (dir: string, left: number): boolean => {
+    const names = readdir(dir);
+    if (names.some((n) => PROJECT_OR_SOLUTION.test(n))) return true;
+    if (left === 0) return false;
+    for (const n of names) {
+      if (n.startsWith(".") || IGNORED_DIRS.has(n.toLowerCase()) || path.extname(n) !== "") continue;
+      if (walk(path.join(dir, n), left - 1)) return true;
+    }
+    return false;
+  };
+  return walk(start, depth);
 }
