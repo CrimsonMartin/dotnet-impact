@@ -236,9 +236,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
     vscode.workspace.onDidSaveTextDocument((doc) => {
       // The decision the file watcher below and the agent hooks share
       // (editKinds.ts shouldRunFor): C#, MSBuild and solution files under a
-      // .NET project or solution, project content (json, xml, config, resx,
-      // razor, cshtml) under a project file; never build output or content
-      // in dot directories. Settings and other non-file documents never run.
+      // .NET project or solution, any other file a project contains or links
+      // (data, content, resources); never build output, documentation or
+      // content in dot directories. Settings and other non-file documents never run.
       if (doc.uri.scheme !== "file" || !shouldRunFor(doc.uri.fsPath, editFilterDeps)) return;
       // Recorded unconditionally: the save's own watcher echo must never
       // masquerade as an external change, paused or not.

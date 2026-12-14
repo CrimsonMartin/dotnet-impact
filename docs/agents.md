@@ -138,11 +138,13 @@ and does nothing unless `tool_input.file_path` is a `.cs`, `.csproj`,
 under a .NET project or solution, a build settings file
 (`Directory.Build.props`/`.targets`/`.rsp`, `Directory.Packages.props`,
 `global.json`, `nuget.config`, `.editorconfig`, `.globalconfig`) with a .NET
-project or solution at or below it, or a `.razor`, `.cshtml`,
-`.resx`, `.config`, `.json` or `.xml` file inside a .NET project (not
-under `bin/`, `obj/`, `node_modules/`, `packages/` or `.vs/`, content not
-in a dot directory, and not a JavaScript toolchain file such as
-`package.json` or `tsconfig.json`). For those it runs
+project or solution at or below it, or any other file inside a .NET project
+or taken in by a project's item (a link or glob from elsewhere), whatever
+its extension (not under `bin/`, `obj/`, `node_modules/`, `packages/` or
+`.vs/`; and unless a project item names it, not in a dot directory, not
+documentation such as `README.md` or `LICENSE` at a project root, not a dot file such as
+`.gitignore`, and not a JavaScript toolchain file such as `package.json` or
+`tsconfig.json`). For those it runs
 `impact run <that file> --strict --format json --timeout <s> --wait-lock <s> --daemon --no-build-map`
 and answers in the hook output format:
 
@@ -207,9 +209,9 @@ What it does:
   `.csproj`, `.props`, `.targets`, `.sln` or `.slnx` file that is inside a
   git repository and under a .NET project or solution, a build settings
   file such as `Directory.Build.props`, `Directory.Packages.props` or
-  `global.json` (the same list as the Claude Code hook), or a `.razor`,
-  `.cshtml`, `.resx`, `.config`, `.json` or `.xml` file under a .NET project
-  (with the same exclusions as the Claude Code hook), the file is queued.
+  `global.json` (the same list as the Claude Code hook), or any other file
+  under a .NET project or taken in by a project's item (with the same
+  exclusions as the Claude Code hook), the file is queued.
   When the assistant message's tool calls have all finished (pi's
   `turn_end`, before the next model request), the queue runs once per
   repository: `impact run <files> --strict --format json --timeout 180 --wait-lock 180 --no-build-map`.

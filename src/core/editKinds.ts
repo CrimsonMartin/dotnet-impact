@@ -1,101 +1,62 @@
 import * as fs from "fs";
 import * as path from "path";
-import { BUILD_SETTINGS_NAMES, isBuildSettingsFile } from "./projects";
-import { cacheRoot } from "./util";
+import {
+  BUILD_SETTINGS_NAMES,
+  CODE_EXTENSIONS,
+  IGNORED_DIRS,
+  inputClassUnder,
+  isBuildSettingsFile,
+  isCodeName,
+  isNonInputName,
+  SOLUTION_EXTENSIONS,
+} from "./inputs";
+import { matchesItem } from "./items";
+import { buildProjectGraph, ITEM_INDEX_FILE, ItemIndex, itemIndexOf } from "./projects";
+import { cacheDirFor, cacheRoot } from "./util";
 
-export { BUILD_SETTINGS_NAMES, isBuildSettingsFile };
+export { BUILD_SETTINGS_NAMES, CODE_EXTENSIONS, isBuildSettingsFile, SOLUTION_EXTENSIONS };
 
 /**
- * Which edited files can change test outcomes: the one list the runner's
- * project-level fallback (runner.ts) uses, and the one decision
+ * Which edited files can change test outcomes: the one decision
  * (editTarget / shouldRunFor) every per-edit entry point shares: the
  * Claude Code hook (cliHook.ts), the pi extension (piImpact.ts) and the
  * VS Code extension's save handler, file watcher and startup check
- * (extension.ts, externalWatch.ts). Kept free of heavy imports and of
- * `vscode`, so the CLI loads it and the hook decides in microseconds.
+ * (extension.ts, externalWatch.ts). It rests on the same file-name rule
+ * (inputs.ts inputClass) and project items (projects.ts projectsForInput)
+ * as the runner's project-level fallback and the freshness stamps, so the
+ * entry points never start a run the runner would answer with nothing, and
+ * never skip a file the runner would select. Kept free of `vscode`, so the
+ * CLI loads it and the hook decides in microseconds when the file's name
+ * and place settle it.
  */
 
-/** C# sources and MSBuild files: worth a run when edited under a .NET project or solution. */
-export const CODE_EXTENSIONS = [".cs", ".csproj", ".props", ".targets"];
-/** Solution files: not inputs of the runner's fallback, but an edit to one is worth a run. */
-export const SOLUTION_EXTENSIONS = [".sln", ".slnx"];
-/**
- * Project content (views, resources, config, data files): the runner runs a
- * project's dependent tests in full when one changes inside that project and
- * ignores it anywhere else.
- */
-export const CONTENT_EXTENSIONS = [".razor", ".cshtml", ".resx", ".config", ".json", ".xml"];
-
-/** Every extension whose edit an entry point hands to a run. */
-export const EDIT_EXTENSIONS = [...CODE_EXTENSIONS, ...SOLUTION_EXTENSIONS, ...CONTENT_EXTENSIONS];
+/** Every extension that counts as code (C#, MSBuild, solution files); any other file counts as content. */
+export const EDIT_EXTENSIONS = [...CODE_EXTENSIONS, ...SOLUTION_EXTENSIONS];
 
 /**
- * Build settings files (projects.ts BUILD_SETTINGS_NAMES: Directory.Build.props/
- * .targets/.rsp, Directory.Packages.props, global.json, nuget.config,
- * .editorconfig, .globalconfig) count as code wherever a .NET project sits at
- * or below them: MSBuild, the SDK and NuGet read them from every directory
- * above a project, and the runner rebuilds and runs every project they apply to.
+ * The editor's file watcher glob: every file. Project inputs have any
+ * extension (a test reads a .txt, .pdf, .png copied to its output); the
+ * decision (shouldRunFor) drops build output, dot directories and
+ * non-inputs.
  */
-const BUILD_SETTINGS_EXTENSIONS = [
-  ...new Set(BUILD_SETTINGS_NAMES.map((n) => n.slice(n.lastIndexOf(".")).toLowerCase())),
-].filter((e) => !EDIT_EXTENSIONS.includes(e));
-
-/**
- * The editor's file watcher glob: every extension the decision can accept
- * (shouldRunFor filters the rest), plus the extensions of the build settings
- * names (`*.editorconfig` matches `.editorconfig`).
- */
-export const EDIT_WATCH_GLOB = `**/*.{${[...EDIT_EXTENSIONS, ...BUILD_SETTINGS_EXTENSIONS].map((e) => e.slice(1)).join(",")}}`;
-
-/** Unmapped changed files that justify project-level fallback runs (runner.ts). */
-export const FALLBACK_FILE_RE = new RegExp(
-  `\\.(${[...CODE_EXTENSIONS, ...CONTENT_EXTENSIONS].map((e) => e.slice(1)).join("|")})$`,
-  "i"
-);
-
-/**
- * Directories whose files are never test inputs: build output, VCS, package
- * caches, Visual Studio state, impact's own folder. The segments the shadow
- * overlay never copies (worktree.ts OVERLAY_SKIP_SEGMENTS), so an edit
- * there could not reach a run anyway.
- */
-const IGNORED_DIRS = new Set(["bin", "obj", "node_modules", ".git", ".vs", ".impact", "packages"]);
-/** JSON files of the JavaScript toolchain that sit in .NET project folders (SPA front ends). */
-const IGNORED_NAMES = /^(package\.json|package-lock\.json|npm-shrinkwrap\.json|jsconfig\.json|tsconfig(\..+)?\.json)$/i;
+export const EDIT_WATCH_GLOB = "**/*";
 
 export type EditKind = "code" | "content";
 
 /**
- * Whether an edited file's name and place make it a test input, and if so,
- * which kind: "code" (C#, MSBuild, solution) or "content" (only relevant
- * inside a .NET project; see inDotnetProject). `root`, when known, is the
- * repository root: directories above it do not count, so a checkout under
- * e.g. `~/.local`, `~/bin` or `.claude/worktrees` is not mistaken for a dot
- * or build-output directory. Without a root only the name counts. The full
- * decision, with the repository and project checks, is editTarget.
+ * Whether an edited file's name and place can make it a test input, and if
+ * so, which kind: "code" (C#, MSBuild, solution, build settings) or
+ * "content" (any other file: relevant inside a .NET project, or where a
+ * project's item takes it in; see editTarget). `root`, when known, is the
+ * repository root: below it, files under build output, package and VCS
+ * folders never count; directories above it do not count, so a checkout
+ * under e.g. `~/.local`, `~/bin` or `.claude/worktrees` is not mistaken for
+ * a dot or build-output directory. Without a root only the name counts.
  */
 export function editKind(file: string, root?: string): EditKind | undefined {
-  const ext = path.extname(file).toLowerCase();
-  const kind: EditKind | undefined =
-    isBuildSettingsFile(file) || CODE_EXTENSIONS.includes(ext) || SOLUTION_EXTENSIONS.includes(ext)
-      ? "code"
-      : CONTENT_EXTENSIONS.includes(ext)
-        ? "content"
-        : undefined;
-  if (!kind) return undefined;
-  if (IGNORED_NAMES.test(path.basename(file))) return undefined;
-  // Directories are only judged below a known repository root.
-  if (!root) return kind;
-  const dirs = path.relative(root, file).split(/[\\/]+/).slice(0, -1);
-  for (const d of dirs) {
-    const s = d.toLowerCase();
-    if (IGNORED_DIRS.has(s)) return undefined;
-    // Tool settings (.claude, .vscode, .github, .config, ...) are not
-    // project content. Code keeps its old rule: only build output and
-    // package folders drop it.
-    if (kind === "content" && s.startsWith(".") && s !== "..") return undefined;
-  }
-  return kind;
+  if (path.basename(file) === "") return undefined;
+  if (root && inputClassUnder(root, file) === "never") return undefined;
+  return isCodeName(file) ? "code" : "content";
 }
 
 export interface EditFilterDeps {
@@ -112,6 +73,11 @@ export interface EditFilterDeps {
    * repository root for other MSBuild files).
    */
   projectBelow?: (file: string, root: string) => boolean;
+  /**
+   * The repository's project item patterns (default loadItemIndex: the
+   * index the last run wrote, else a scan of the project files).
+   */
+  itemIndex?: (root: string) => ItemIndex;
   /** impact's cache root, whose shadow worktrees are never edits (default util.cacheRoot). */
   cacheRoot?: () => string;
 }
@@ -125,17 +91,26 @@ export interface EditTarget {
 /**
  * Whether an edit to `file` (absolute) should start a run, and in which
  * repository: the one decision of every per-edit entry point (the agent
- * hooks; the editor's saves, file watcher and startup check). A file counts
- * when its kind does (editKind, judged below its git work tree: no build
- * output or package folders, no JavaScript toolchain json, no content in
- * dot directories), it is inside a git repository, and it sits under a
- * .NET project: code (C#, MSBuild, solution files) under a project or
- * solution file, content (json, xml, config, resx, razor, cshtml) under a
- * project file, the runner's own rule for content. Anything else would come
- * back nothing-affected or not-verified, or, in a checkout without an
- * impact map, put the no-map note on every such edit. Files in impact's
- * cache (shadow worktrees, git work trees of their own) never count. Cheap:
- * the name decides first, then a few stats and readdirs.
+ * hooks; the editor's saves, file watcher and startup check). The file must
+ * be inside a git repository, not in impact's cache (shadow worktrees, git
+ * work trees of their own), and not under build output, package or VCS
+ * folders (inputs.ts IGNORED_DIRS). Then:
+ *
+ * - code (C#, MSBuild, solution files) counts under a project or solution
+ *   file; build settings files and .props/.targets also where a project or
+ *   solution sits at or below them;
+ * - any other file counts under a project file (the runner's ownership
+ *   rule: any extension), unless its name is a non-input (documentation,
+ *   dot files, editor leftovers, the JavaScript toolchain's json) or it is
+ *   in a dot directory;
+ * - any file also counts when a project's item takes it in (a link or glob
+ *   from another directory, an explicitly named README.md), as the runner
+ *   sees it (projects.ts projectsForInput, through the item index).
+ *
+ * Anything else would come back nothing-affected or not-verified, or, in a
+ * checkout without an impact map, put the no-map note on every such edit.
+ * Cheap: the name decides first, then a few stats and readdirs, and the
+ * item index only for files no project directory holds.
  */
 export function editTarget(file: string, deps: EditFilterDeps = {}): EditTarget | undefined {
   if (editKind(file) === undefined) return undefined;
@@ -144,12 +119,60 @@ export function editTarget(file: string, deps: EditFilterDeps = {}): EditTarget 
   if (isInside(file, (deps.cacheRoot ?? cacheRoot)())) return undefined;
   const kind = editKind(file, root);
   if (!kind) return undefined;
+  // Documentation names are non-inputs at a project or repository root only (projectsForInput).
+  const dir = path.dirname(path.resolve(file));
+  const docsHere =
+    isNonInputName(file, true) === isNonInputName(file, false) ||
+    dir === path.resolve(root) ||
+    projectDirOrGone(dir);
+  const cls = inputClassUnder(root, file, docsHere);
+  const listed = () => itemsTakeIn(file, root, cls === "input", deps);
   const ok =
     kind === "code"
       ? (deps.underProject ?? underDotnetProject)(file, root) ||
-        (isSharedMsbuildName(file) && (deps.projectBelow ?? dotnetBelow)(file, root))
-      : (deps.inProject ?? inDotnetProject)(file, root);
+        (isSharedMsbuildName(file) && (deps.projectBelow ?? dotnetBelow)(file, root)) ||
+        listed()
+      : (cls === "input" && (deps.inProject ?? inDotnetProject)(file, root)) || listed();
   return ok ? { root, kind } : undefined;
+}
+
+/**
+ * Whether some project item takes `file` in: a resolved pattern matching
+ * it, or, for a file whose name and place make it an input, an unresolved
+ * one (which may match anything). The runner's rule (projectsForInput).
+ */
+function itemsTakeIn(file: string, root: string, ordinary: boolean, deps: EditFilterDeps): boolean {
+  const index = (deps.itemIndex ?? loadItemIndex)(root);
+  return index.patterns.some((p) => (p.resolved || ordinary) && matchesItem(p, file));
+}
+
+/**
+ * The item index of a repository: what the last run wrote to its cache
+ * (projects.ts writeItemIndex, refreshed with every project scan), else a
+ * scan of its project files now (a checkout no run has seen yet).
+ */
+export function loadItemIndex(root: string): ItemIndex {
+  try {
+    const parsed = JSON.parse(fs.readFileSync(path.join(cacheDirFor(root), ITEM_INDEX_FILE), "utf8")) as ItemIndex;
+    if (parsed && parsed.v === 1 && Array.isArray(parsed.patterns)) return parsed;
+  } catch {
+    /* no run has written one: scan */
+  }
+  return itemIndexOf(buildProjectGraph(root));
+}
+
+/**
+ * Whether `dir` holds a project file, or cannot be read (a directory gone
+ * with the file: no fixture left to protect, so documentation rules apply).
+ */
+function projectDirOrGone(dir: string): boolean {
+  let names: string[];
+  try {
+    names = fs.readdirSync(dir);
+  } catch {
+    return true;
+  }
+  return names.some((n) => /\.csproj$/i.test(n));
 }
 
 /** Build settings files and .props/.targets: MSBuild inputs that can apply to projects elsewhere in the tree. */
@@ -162,11 +185,16 @@ export function shouldRunFor(file: string, deps: EditFilterDeps = {}): boolean {
   return editTarget(file, deps) !== undefined;
 }
 
+/** How long cachedEditFilterDeps reuses a repository's item index. */
+const INDEX_TTL_MS = 5000;
+
 /**
  * `deps` with its file system lookups memoized per directory, for callers
  * that judge many files (a watcher burst, an agent session). Every lookup
  * depends only on the file's directory (and the root); an entry older than
  * `ttlMs` is looked up again, so a project file created meanwhile is seen.
+ * The item index is memoized per repository for at most INDEX_TTL_MS, so a
+ * link added to a project file in a long session is seen.
  */
 export function cachedEditFilterDeps(
   deps: EditFilterDeps = {},
@@ -187,11 +215,21 @@ export function cachedEditFilterDeps(
     };
   }
   const rootOf = memo((file) => (deps.repoRootOf ?? findRepoRoot)(file));
+  const indexes = new Map<string, { at: number; value: ItemIndex }>();
+  const index = (root: string): ItemIndex => {
+    const t = now();
+    const hit = indexes.get(root);
+    if (hit && t - hit.at < Math.min(ttlMs, INDEX_TTL_MS)) return hit.value;
+    const value = (deps.itemIndex ?? loadItemIndex)(root);
+    indexes.set(root, { at: t, value });
+    return value;
+  };
   return {
     repoRootOf: (file) => rootOf(file, ""),
     underProject: memo(deps.underProject ?? underDotnetProject),
     inProject: memo(deps.inProject ?? inDotnetProject),
     projectBelow: memo(deps.projectBelow ?? dotnetBelow),
+    itemIndex: index,
     cacheRoot: deps.cacheRoot,
   };
 }

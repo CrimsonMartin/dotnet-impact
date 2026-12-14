@@ -114,9 +114,9 @@ export class ExternalChangeBatcher {
 /**
  * Repo-relative changed files (the startup check, #33) that start a run:
  * the same decision as saves, watcher events and the agent hooks
- * (editKinds.ts shouldRunFor). The startup digest also fingerprints files
- * no run reacts to (txt, md, sql, yaml fixtures); those alone must not
- * start a run, just as their save does not.
+ * (editKinds.ts shouldRunFor). The startup digest fingerprints what the
+ * freshness stamps cover (inputs.ts, the same rule), so the two agree;
+ * the filter still drops anything a save would not run for.
  */
 export function startupTriggers(repoRoot: string, relFiles: string[], deps?: EditFilterDeps): string[] {
   return relFiles.filter((f) => shouldRunFor(path.resolve(repoRoot, f), deps));

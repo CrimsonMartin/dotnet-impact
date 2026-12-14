@@ -2,7 +2,8 @@ import * as crypto from "crypto";
 import * as fs from "fs";
 import * as path from "path";
 import { BuildDiagnostic, mapShadowToRepo, parseMsbuildOutput } from "./buildDiagnostics";
-import { FALLBACK_FILE_RE } from "./editKinds";
+import { isCodeName } from "./inputs";
+import { matchesItem } from "./items";
 import {
   buildRunsettings,
   collectClassCoverage,
@@ -26,7 +27,6 @@ import {
 import { mtpListTests, mtpOutcomes, mtpRun, parseMtpRunOutput } from "./mtp";
 import {
   affectedTestProjects,
-  buildFilesDetail,
   buildProjectGraph,
   dependentTestProjects,
   ProjectGraph,
@@ -35,6 +35,10 @@ import {
   projectForFile,
   projectStamp,
   projectsUsingBuildFile,
+  projectsForInput,
+  InputFileReason,
+  fallbackDetail,
+  writeItemIndex,
   stampNewestMs,
   testProjects,
 } from "./projects";
@@ -105,6 +109,24 @@ export interface AffectedSet {
    * Absent when there are none.
    */
   buildFiles?: string[];
+  /**
+   * Changed non-code project inputs (data files, content, resources; any
+   * extension) that put test projects into fallbackProjects, with those
+   * projects (projects.ts projectsForInput). Absent when there are none.
+   */
+  inputFiles?: InputFileReason[];
+}
+
+/**
+ * A changed file and the projects it is an input of: the step between "which
+ * projects does this file affect" and "which tests run". Today every
+ * dependent test project of those projects runs in full; a narrower step
+ * (the test classes seen opening the file) would replace that per file.
+ */
+interface InputSelection {
+  /** Repo-relative path. */
+  file: string;
+  projects: ProjectInfo[];
 }
 
 
@@ -247,7 +269,7 @@ export class Runner {
       this.seedRestorePending = false;
       await this.restoreShadow();
     }
-    this.graph = buildProjectGraph(this.repoRoot);
+    this.graph = this.scanProjects();
     // Instrument only first-party assemblies (derived from the graph, not config).
     const names = [...this.graph.projects.values()].map((p) => p.assemblyName);
     this.settingsFile = path.join(this.shadow.dir, ".impact-runsettings.xml");
@@ -300,8 +322,38 @@ export class Runner {
   }
 
   projectGraph(): ProjectGraph {
-    if (!this.graph) this.graph = buildProjectGraph(this.repoRoot);
+    if (!this.graph) this.graph = this.scanProjects();
     return this.graph;
+  }
+
+  /**
+   * Files selection found through an item pattern this scan could not
+   * resolve (`$(Prop)\**`), per project (lower-case csproj): no stamp covers
+   * them, so they join that project's buildInputs for the life of this
+   * Runner, and its next build refreshes their output copies.
+   */
+  private readonly unresolvedInputs = new Map<string, Set<string>>();
+
+  /** A fresh project graph, with unresolvedInputs applied and the edit filter's item index written. */
+  private scanProjects(): ProjectGraph {
+    const graph = buildProjectGraph(this.repoRoot);
+    for (const [key, files] of this.unresolvedInputs) {
+      const p = graph.projects.get(key);
+      if (p) p.buildInputs = [...new Set([...(p.buildInputs ?? []), ...files])].sort();
+    }
+    writeItemIndex(cacheDirFor(this.repoRoot), graph);
+    return graph;
+  }
+
+  /** Record (and apply to the current graph) a file only an unresolved item pattern takes into `p`. */
+  private noteUnresolvedInput(p: ProjectInfo, abs: string): void {
+    if ((p.buildInputs ?? []).some((f) => f.toLowerCase() === abs.toLowerCase())) return;
+    if (p.dir && abs.toLowerCase().startsWith(p.dir.toLowerCase() + path.sep)) return;
+    const key = path.resolve(p.csproj).toLowerCase();
+    let set = this.unresolvedInputs.get(key);
+    if (!set) this.unresolvedInputs.set(key, (set = new Set()));
+    set.add(abs);
+    p.buildInputs = [...new Set([...(p.buildInputs ?? []), abs])].sort();
   }
 
   private shadowPath(repoFile: string): string {
@@ -841,15 +893,44 @@ export class Runner {
       buildFiles.push(f);
       for (const p of dependentTestProjects(graph, users)) fallback.set(p.csproj.toLowerCase(), p);
     }
+    const shared = new Set(buildFiles);
+    const inputs: InputSelection[] = [];
     for (const f of unknownFiles) {
-      if (!FALLBACK_FILE_RE.test(f)) continue;
+      if (shared.has(f)) continue;
       const abs = path.join(this.repoRoot, f);
-      // Non-.cs files (project files, config) only trigger fallback when they
-      // belong to a project; stray repo-root json/xml shouldn't run everything.
-      if (!/\.cs$/i.test(f) && !projectForFile(graph, abs)) continue;
-      for (const p of affectedTestProjects(graph, abs)) {
-        fallback.set(p.csproj.toLowerCase(), p);
+      if (isCodeName(f)) {
+        // Code without mapped tests (a new .cs file, a project file): its
+        // project's dependent tests, every test project for a .cs file no
+        // project owns, plus projects that link it in (Compile Include="..\x.cs").
+        if (/\.(sln|slnx)$/i.test(f)) continue;
+        if (!/\.cs$/i.test(f) && !projectForFile(graph, abs)) continue;
+        for (const p of affectedTestProjects(graph, abs)) fallback.set(p.csproj.toLowerCase(), p);
+        const linking = projectsForInput(graph, abs, this.repoRoot).filter((p) => p !== projectForFile(graph, abs));
+        for (const p of dependentTestProjects(graph, linking)) fallback.set(p.csproj.toLowerCase(), p);
+        continue;
       }
+      // Any other file (data, content, resources: any extension) is an input
+      // of the project whose directory holds it and of every project whose
+      // items take it in (projects.ts projectsForInput); files outside every
+      // project that no item names select nothing.
+      const projects = projectsForInput(graph, abs, this.repoRoot);
+      if (projects.length === 0) continue;
+      for (const p of projects) {
+        const viaUnresolved = !(p.items ?? []).some((it) => it.resolved && matchesItem(it, abs));
+        if (viaUnresolved && projectForFile(graph, abs) !== p) this.noteUnresolvedInput(p, abs);
+      }
+      inputs.push({ file: f, projects });
+    }
+    // Per-file narrowing (e.g. to the test classes seen reading the file)
+    // belongs here, between the projects a file is an input of and the
+    // tests that run; today each such project's dependent test projects run
+    // in full.
+    const inputFiles: InputFileReason[] = [];
+    for (const { file, projects } of inputs) {
+      const tests = dependentTestProjects(graph, projects);
+      if (tests.length === 0) continue;
+      for (const p of tests) fallback.set(p.csproj.toLowerCase(), p);
+      inputFiles.push({ file, testProjects: tests.map((p) => p.name).sort() });
     }
     // Don't double-run: if a fallback project is being run in full, drop its mapped classes.
     const fallbackRel = new Set(
@@ -863,6 +944,7 @@ export class Runner {
       fallbackProjects: [...fallback.values()],
       changedFiles: rel,
       ...(buildFiles.length > 0 ? { buildFiles } : {}),
+      ...(inputFiles.length > 0 ? { inputFiles } : {}),
     };
   }
 
@@ -1647,7 +1729,7 @@ export class Runner {
     const outcomes: TestOutcome[] = [];
     let output = "";
     let ok = true;
-    const why = buildFilesDetail(affected.buildFiles);
+    const why = fallbackDetail(affected);
     if (why) this.logSink(why);
 
     // Group mapped classes by owning test project.

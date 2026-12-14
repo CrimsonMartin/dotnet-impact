@@ -1,7 +1,7 @@
 import * as fs from "fs";
 import * as path from "path";
 import { DEFAULT_HOOK_TIMEOUT_S, HOOK_SETTINGS_HEADROOM_S } from "./cliHook";
-import { CODE_EXTENSIONS, CONTENT_EXTENSIONS, SOLUTION_EXTENSIONS } from "./editKinds";
+import { CODE_EXTENSIONS, SOLUTION_EXTENSIONS } from "./editKinds";
 import { git } from "./util";
 
 /**
@@ -116,8 +116,8 @@ export function agentSnippet(command: string, flavor: "claude" | "generic"): str
   if (flavor === "claude") {
     lines.push(
       "- A PostToolUse hook in `.claude/settings.json` runs the affected tests after every edit of a",
-      `  ${INIT_FILTER_EXTENSIONS.join("/")} file, or of a ${CONTENT_EXTENSIONS.join("/")} file inside a`,
-      "  .NET project, and reports failures next to the edit result",
+      `  ${INIT_FILTER_EXTENSIONS.join("/")} file, or of any other file a .NET project contains or links`,
+      "  (data, content, resources), and reports failures next to the edit result",
       "  (through the `impact serve` daemon, which keeps test hosts warm; `impact serve --stop` ends it).",
       "  A failure there means the tests affected by that edit fail now: fix the code (or the test, if",
       "  the behaviour change is intended) before moving on."

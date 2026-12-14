@@ -23,8 +23,8 @@ export { findRepoRoot, inDotnetProject, isInside, underDotnetProject };
  * Flow: pi's `tool_result` event reports each finished `edit`/`write` call;
  * the session collects the files among them whose edit can change test
  * outcomes (editKinds.ts: C#, MSBuild and solution files under a .NET
- * project or solution; project content such as json, config, resx, razor
- * and cshtml under a .NET project file), grouped by git repository. At
+ * project or solution; any other file a .NET project contains or links:
+ * data, content, resources), grouped by git repository. At
  * `turn_end` (after every tool call of the assistant message
  * has finished, before the next model request) the batch runs once per
  * repository: `impact run <files> --strict --format json --no-build-map`.

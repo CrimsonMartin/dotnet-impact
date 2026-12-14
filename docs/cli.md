@@ -74,6 +74,21 @@ project imports by a relative path to that project. Those projects are
 rebuilt (restoring first when package or MSBuild settings changed) and the
 test projects that depend on them run in full.
 
+Any other changed file (data, content, resources, of any extension) is an
+input of the project whose directory contains it and of every project whose
+`Include`/`Update` items take it in (a link or glob from another directory,
+such as `<None Include="..\Other\Data\**" CopyToOutputDirectory="..."/>`).
+Those projects are rebuilt, so their output copies are current, and their
+dependent test projects run in full. Not inputs: files under `bin/`, `obj/`,
+`node_modules/`, `packages/`, `.vs/` or `.git/`, and, unless a project item
+names them, documentation (`README`, `LICENSE`, `CHANGELOG`, ...) at a project
+or repository root, dot files
+(`.gitignore`, ...), editor backups, files in dot directories and JavaScript
+toolchain json (`package.json`, `tsconfig.json`). A file outside every
+project that no item names selects nothing. Item patterns are read
+statically: conditions count as true, and a pattern built from a property
+impact cannot resolve may match any file.
+
 ## `impact run`
 
 ### Exit codes
@@ -235,12 +250,12 @@ line. This holds for every outcome, including usage errors (`reason:
 | `schema` | `1`. Fields may be added within a schema version. Anything incompatible bumps it. |
 | `status` | `passed`, `failed`, `build-failed`, `nothing-affected` or `not-verified` |
 | `reason` | only when `not-verified`: one of the codes in the table above |
-| `detail` | optional human sentence (why it is not verified, what "nothing affected" meant, the tail of a test run that failed without a failing test, or which shared MSBuild/SDK settings change made whole projects run) |
+| `detail` | optional human sentence (why it is not verified, what "nothing affected" meant, the tail of a test run that failed without a failing test, or which shared MSBuild/SDK settings change or changed project files made whole projects run) |
 | `summary` | `passed`, `failed`, `skipped` test counts and `durationMs` of the whole command |
 | `failures` | `test` (as the framework names it, theory arguments included), `class`, `message`, plus `file`/`line` when known |
 | `buildErrors` | `file`, `line`, `column` (1-based; 0 for project-level errors with no span), `code`, `message` |
 | `ranClasses` | mapped test classes selected |
-| `fallbackProjects` | test projects run in full because changed files aren't mapped, or because a shared MSBuild/SDK settings file they build with changed |
+| `fallbackProjects` | test projects run in full because changed files aren't mapped (data and content files of a project, or linked into it, included), or because a shared MSBuild/SDK settings file they build with changed |
 | `changedFiles` | the change set, repo-relative |
 | `fastPath` | `hit`, `miss` or `off` (whether the run was hot-patched). An in-process run reports `off`; a run served by `impact serve` reports any of them. It is absent when nothing was built. |
 | `autoMap` | only when this run created the checkout's impact map first: `{ "action": "built" \| "seeded", "classes": <test classes in the map>, "durationMs": <time of the map step> }`. `seeded` means a sibling checkout's map was taken over with nothing left to recompute. |

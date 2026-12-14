@@ -1,5 +1,6 @@
 import * as fs from "fs";
 import * as path from "path";
+import { IGNORED_DIRS } from "./inputs";
 import { cacheDirFor, git, parseStatusZ, StatusEntry } from "./util";
 
 export interface Shadow {
@@ -18,7 +19,7 @@ const OVERLAY_MANIFEST = "overlay-manifest.json";
  * matched nothing, and Roslyn silently skipped every edit: a breaking save
  * stayed green with zero diagnostics (#28). Mirrors projects.ts SKIP_DIRS.
  */
-const OVERLAY_SKIP_SEGMENTS = new Set(["bin", "obj", "node_modules", ".git", ".vs", ".impact", "packages"]);
+const OVERLAY_SKIP_SEGMENTS = IGNORED_DIRS;
 
 /** True when a repo-relative path has a segment the overlay must never copy. */
 export function isOverlaySkippedPath(repoRelative: string): boolean {

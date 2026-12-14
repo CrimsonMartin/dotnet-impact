@@ -22,8 +22,8 @@ import { EDIT_EXTENSIONS, EditFilterDeps, editKind, shouldRunFor } from "./editK
  * mistaken by the agent for a test result.
  *
  * Fast and safe by construction: anything that is not a C# source, an
- * MSBuild or solution file under a .NET project or solution, or project
- * content inside a .NET project (editKinds.ts shouldRunFor, the decision
+ * MSBuild or solution file under a .NET project or solution, or a file a
+ * .NET project contains or links (editKinds.ts shouldRunFor, the decision
  * the pi and VS Code extensions share) returns before a Runner, a git call or a dotnet process exists; the
  * edited file is passed as the single positional argument (never
  * interpolated into a shell); the run is `--strict --format json`, bounded by `--timeout`, and waits for a concurrent run's lock

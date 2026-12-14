@@ -88,11 +88,12 @@ test("only edit/write results on C#, MSBuild and project content files are picke
   assert.equal(editedPath("edit", null, "/r"), undefined);
   for (const f of ["A.cs", "a.CS", "P.csproj", "Directory.Build.props", "x.targets", "S.sln", "S.slnx"]) assert.ok(isRelevantFile(f), f);
   for (const f of ["appsettings.json", "App.config", "S.resx", "d.xml", "I.razor", "V.cshtml"]) assert.ok(isRelevantFile(f), f);
-  for (const f of ["README.md", "package.json", "tsconfig.json", "x.ts", "a.csx"]) assert.ok(!isRelevantFile(f), f);
+  // Any other file may be a project input (data copied to the output); the decision judges its place.
+  for (const f of ["rates.txt", "logo.pdf", "x.ts", "a.csx"]) assert.ok(isRelevantFile(f), f);
 
   const { session } = harness();
   assert.equal(session.onToolResult("edit", { path: "src/A.cs" }, false, "/r"), true);
-  assert.equal(session.onToolResult("edit", { path: "README.md" }, false, "/r"), false, "not C#");
+  assert.equal(session.onToolResult("edit", { path: "README.md" }, false, "/r"), false, "documentation");
   assert.equal(session.onToolResult("edit", { path: "src/B.cs" }, true, "/r"), false, "failed edit");
   assert.equal(session.onToolResult("write", { path: "/tmp/C.cs" }, false, "/r"), false, "outside any repo");
   assert.equal(session.onToolResult("write", { path: "web/D.cs" }, false, "/r"), false, "not under a .NET project");
@@ -112,6 +113,9 @@ test("project content is queued only inside a .NET project; tool settings, packa
   assert.equal(session.onToolResult("edit", { path: "src/Web/bin/Debug/appsettings.json" }, false, "/r"), false);
   assert.equal(session.onToolResult("edit", { path: "src/Web/node_modules/x/y.json" }, false, "/r"), false);
   assert.equal(session.onToolResult("edit", { path: "src/Web/obj/Gen.cs" }, false, "/r"), false, "build output, code too");
+  assert.equal(session.onToolResult("edit", { path: "src/Web/Data/rates.txt" }, false, "/r"), true, "data file of any extension");
+  assert.equal(session.onToolResult("edit", { path: "src/Web/README.md" }, false, "/r"), false, "documentation no item names");
+  assert.equal(session.onToolResult("edit", { path: "docs/notes.txt" }, false, "/r"), false, "data outside every project");
 });
 
 test("a stray json edit in a checkout without a map runs nothing and leaves the no-map note unspent", async () => {

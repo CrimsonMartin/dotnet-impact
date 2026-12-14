@@ -148,6 +148,10 @@ Actions workflow: [docs/ci.md](docs/ci.md).
 - `.csproj` / config edits use the project-graph fallback, not the map.
   Shared build settings (`Directory.Build.props`, `Directory.Packages.props`,
   `global.json`, ...) rebuild and run every project at or below them.
+- Data files (any extension) run every test project that contains them,
+  links them or references a project that does, in full. A file outside
+  every project that no project item names (say, read by a relative path)
+  runs nothing.
 - A changed **public/internal signature** takes the rebuild path unless every
   project that consumes it is already in the hot-patch session (has a
   baseline from an earlier build). With all consumers present the engine

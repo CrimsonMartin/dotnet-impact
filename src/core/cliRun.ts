@@ -5,7 +5,7 @@ import type { BuildDiagnostic } from "./buildDiagnostics";
 import { cliChangeSet } from "./changeset";
 import { locateClasses, locateMethod, stripNesting } from "./locate";
 import { waitForShadowLock } from "./lock";
-import { buildFilesDetail, testProjects } from "./projects";
+import { fallbackDetail, testProjects } from "./projects";
 import type { AffectedSet, DiagnosticsEvent, RunResult, Runner } from "./runner";
 import { seedDisabledByEnv } from "./siblings";
 import { failureLocation, TestOutcome } from "./trx";
@@ -699,7 +699,7 @@ async function executeRunInner(runner: Runner, opts: ExecuteRunOptions, given?: 
     const report = reportFrom(runner, result, affected.changedFiles, collectBuildErrors(diagnostics, repoRoot), shadow.dir, {
       aborted: signal?.aborted === true ? abortCode(signal) : undefined,
       fastPath: fastPathOf(timing),
-      why: buildFilesDetail(affected.buildFiles),
+      why: fallbackDetail(affected),
     });
     return autoMap ? { ...report, autoMap } : report;
   } finally {
