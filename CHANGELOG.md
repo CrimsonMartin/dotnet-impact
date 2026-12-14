@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- A `not-verified`/`no-results` report now ends its `detail` with the last lines the test runner printed (a filter that matched nothing, a test host that failed to start), so the cause can be read from the report.
+
 ## 0.6.3
 
 - The Claude Code hook (`impact hook claude-code`) and the pi extension now also run the affected tests after an edit to a `.razor`, `.cshtml`, `.resx`, `.config`, `.json` or `.xml` file inside a .NET project, the file kinds `impact run` already handled with a project-level fallback; before, such edits ran no tests at all. Files of these kinds outside every project, under `bin/`, `obj/`, `node_modules/` or a dot directory (`.claude/`, `.vscode/`, ...), and JavaScript toolchain files (`package.json`, `tsconfig.json`, ...) start no run, so they produce no message, including in a checkout without an impact map. The generated lint-staged and pre-commit.com filters (`impact init`) are unchanged.
