@@ -137,6 +137,7 @@ export async function runCaptureScenario(
   const map = await cli(root, ["build-map", "--capture"], env);
   assert.equal(map.code, 0, `build-map --capture failed:\n${map.stdout}\n${map.stderr.slice(-4000)}`);
   step("build-map --capture: exit 0");
+  lastStderr = `${map.stdout}\n${map.stderr}`;
 
   // Read the store as the CLI left it (the test process shares IMPACT_CACHE_DIR).
   const saved = process.env.IMPACT_CACHE_DIR;

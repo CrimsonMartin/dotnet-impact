@@ -306,18 +306,23 @@ public static class Capture
         return false;
     }
 
+    /// <summary>Set on the self-test thread: its probe folder counts as a root, nothing is written.</summary>
+    [ThreadStatic] internal static string SelfTestRoot;
+
     public static void OnOpen(string path, bool isDir)
     {
-        if (!active || busy || path == null) return;
-        if (!InRoots(path)) return;
+        var selfTest = SelfTestRoot;
+        if ((!active && selfTest == null) || busy || path == null) return;
+        if (selfTest != null ? !path.StartsWith(selfTest, cmp) : !InRoots(path)) return;
         busy = true;
         try
         {
-            var scope = CurrentScope();
+            var scope = selfTest != null ? "Impact.SelfTest" : CurrentScope();
             if (!isDir && ReferenceEquals(path, lastPath) && ReferenceEquals(scope, lastScope)) return; // nested Open overload
             lastPath = path;
             lastScope = scope;
             var foreign = scope != null && InForeignCache(scope);
+            if (selfTest != null) return;
             Line("{\"k\":\"" + (isDir ? "d" : "o") + "\",\"t\":" + Now() + ",\"p\":" + J(path) +
                  (scope != null ? ",\"c\":" + J(scope) : "") + (foreign ? ",\"f\":\"c\"" : "") + "}");
         }

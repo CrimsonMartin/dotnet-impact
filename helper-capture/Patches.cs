@@ -73,9 +73,11 @@ internal static class Patches
 
     /// <summary>
     /// The patched process must behave exactly as before: read back a file
-    /// and list a folder written just now. A wrong file read throws (the
-    /// process is unsupported); a wrong listing removes the listing patch
-    /// (listings are then reported as not captured).
+    /// and list a folder written just now, on a thread where that folder
+    /// counts as a root, so the whole recording path (scope, stack
+    /// inspection) runs inside the patched calls. A wrong file read throws
+    /// (the process is unsupported); a wrong listing removes the listing
+    /// patch (listings are then reported as not captured).
     /// </summary>
     static void SelfTest(ref bool dir)
     {
@@ -85,11 +87,28 @@ internal static class Patches
             Directory.CreateDirectory(probe);
             var f = Path.Combine(probe, "probe.txt");
             File.WriteAllText(f, "impact");
-            if (File.ReadAllText(f) != "impact") throw new InvalidOperationException("a patched file read returned other content");
+            string read = null;
+            string[] listed = null;
+            Exception error = null;
+            var t = new Thread(() =>
+            {
+                Capture.SelfTestRoot = Path.GetFullPath(probe);
+                try
+                {
+                    read = File.ReadAllText(f);
+                    try { listed = Directory.GetFiles(probe); } catch { }
+                }
+                catch (Exception e)
+                {
+                    error = e;
+                }
+            }) { IsBackground = true, Name = "impact-capture-selftest" };
+            t.Start();
+            t.Join();
+            if (error != null || read != "impact")
+                throw new InvalidOperationException("a patched file read returned other content" + (error != null ? ": " + error.Message : ""));
             if (dir)
             {
-                string[] listed = null;
-                try { listed = Directory.GetFiles(probe); } catch { }
                 if (listed is not { Length: 1 } || Path.GetFileName(listed[0]) != "probe.txt")
                 {
                     if (dirMethod != null) H.Unpatch(dirMethod, HarmonyPatchType.Prefix, H.Id);
