@@ -13,7 +13,8 @@ import { classVerdicts, failureLocation } from "./core/trx";
 import { cacheDirFor, setDotnetPath, toRepoRelative } from "./core/util";
 import { WarmCoverage } from "./core/coverageSession";
 import { MtpSessionRunner } from "./core/mtpSession";
-import { ExternalChangeBatcher } from "./core/externalWatch";
+import { ExternalChangeBatcher, startupTriggers } from "./core/externalWatch";
+import { cachedEditFilterDeps, EDIT_WATCH_GLOB, EditFilterDeps, shouldRunFor } from "./core/editKinds";
 import { LiveTesting } from "./core/liveTesting";
 import { HotPatcher } from "./core/hotpatch";
 import { ForeignShadowWatch, waitForShadowLock, withShadowLock } from "./core/lock";
@@ -233,11 +234,16 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
 
   context.subscriptions.push(
     vscode.workspace.onDidSaveTextDocument((doc) => {
-      if (!/\.(cs|razor|cshtml)$/i.test(doc.fileName)) return;
+      // The decision the file watcher below and the agent hooks share
+      // (editKinds.ts shouldRunFor): C#, MSBuild and solution files under a
+      // .NET project or solution, project content (json, xml, config, resx,
+      // razor, cshtml) under a project file; never build output or content
+      // in dot directories. Settings and other non-file documents never run.
+      if (doc.uri.scheme !== "file" || !shouldRunFor(doc.uri.fsPath, editFilterDeps)) return;
       // Recorded unconditionally: the save's own watcher echo must never
       // masquerade as an external change, paused or not.
-      externalBatcher?.noteSave(doc.fileName);
-      liveTesting?.noteSave(doc.fileName);
+      externalBatcher?.noteSave(doc.uri.fsPath);
+      liveTesting?.noteSave(doc.uri.fsPath);
     })
   );
 
@@ -255,6 +261,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
         3000,
         2 * vscode.workspace.getConfiguration("dotnetImpact").get<number>("externalDebounceMs", 1000)
       ),
+    filterDeps: editFilterDeps,
     isDirtyInEditor: (abs) =>
       vscode.workspace.textDocuments.some((d) => d.uri.fsPath === abs && d.isDirty),
     onBatch: (files) => {
@@ -266,7 +273,10 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
       liveTesting?.noteChanged(files);
     },
   });
-  const fsWatcher = vscode.workspace.createFileSystemWatcher("**/*.{cs,razor,cshtml}");
+  // Every kind the decision can accept; build output (bin/obj, rewritten by
+  // every build), node_modules and .git events match the glob too and are
+  // dropped by noteChange before anything is queued.
+  const fsWatcher = vscode.workspace.createFileSystemWatcher(EDIT_WATCH_GLOB);
   const onFsEvent = (uri: vscode.Uri) => {
     if (!vscode.workspace.getConfiguration("dotnetImpact").get<boolean>("watchExternalChanges", true))
       return;
@@ -277,6 +287,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<void> 
   fsWatcher.onDidDelete(onFsEvent);
   context.subscriptions.push(fsWatcher, { dispose: () => externalBatcher?.dispose() });
 }
+
+/**
+ * Lookups of the run decision, cached per directory for a few seconds: a
+ * git checkout or a build fires thousands of watcher events from a few
+ * directories. Short enough that a project file created a moment ago counts.
+ */
+const editFilterDeps: EditFilterDeps = cachedEditFilterDeps({}, 5000);
 
 function updateStatus(text: string, spin = false): void {
   statusBar.text = `$(${spin ? "sync~spin" : "beaker"}) impact: ${text}`;
@@ -387,7 +404,9 @@ async function runStartupChanges(): Promise<void> {
   const cfg = vscode.workspace.getConfiguration("dotnetImpact");
   if (!cfg.get<boolean>("watchExternalChanges", true)) return;
   try {
-    const changed = runner.sourceChangesSinceLastSession();
+    // Only what a save or a watcher event would run for (the startup digest
+    // also covers txt/md/sql/yaml fixtures).
+    const changed = startupTriggers(runner.repoRoot, runner.sourceChangesSinceLastSession(), editFilterDeps);
     if (changed.length === 0) return;
     output.appendLine(
       `startup: ${changed.length} source file(s) changed while closed — running affected tests`

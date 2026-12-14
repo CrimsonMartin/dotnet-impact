@@ -134,10 +134,12 @@ writes two things:
 
 `impact hook claude-code` reads the hook input Claude Code writes to stdin
 and does nothing unless `tool_input.file_path` is a `.cs`, `.csproj`,
-`.props`, `.targets`, `.sln` or `.slnx` file, or a `.razor`, `.cshtml`,
+`.props`, `.targets`, `.sln` or `.slnx` file inside a git repository and
+under a .NET project or solution, or a `.razor`, `.cshtml`,
 `.resx`, `.config`, `.json` or `.xml` file inside a .NET project (not
-under `bin/`, `obj/`, `node_modules/` or a dot directory, and not a
-JavaScript toolchain file such as `package.json` or `tsconfig.json`). For those it runs
+under `bin/`, `obj/`, `node_modules/`, `packages/` or `.vs/`, content not
+in a dot directory, and not a JavaScript toolchain file such as
+`package.json` or `tsconfig.json`). For those it runs
 `impact run <that file> --strict --format json --timeout <s> --wait-lock <s> --daemon --no-build-map`
 and answers in the hook output format:
 
@@ -233,7 +235,7 @@ What it does:
   session, and the agent typically calls the tool right away:
 
   ```
-  impact: this checkout has no impact map yet, so C# edits are not being tested. Call the impact_run tool once (the user can type /impact) to build it: about a solution build plus test discovery. Later edits are then tested automatically.
+  impact: this checkout has no impact map yet, so edits are not being tested. Call the impact_run tool once (the user can type /impact) to build it: about a solution build plus test discovery. Later edits are then tested automatically.
   ```
 
   A timeout, a busy lock, no dotnet and the like only show in the footer

@@ -2,7 +2,17 @@ import { spawn } from "child_process";
 import * as fs from "fs";
 import * as path from "path";
 import { HOOK_KILL_GRACE_S, HookRunReport, hookOutputFor, parseReport } from "./cliHook";
-import { editKind, findRepoRoot, inDotnetProject, isInside, safeReaddir, underDotnetProject } from "./editKinds";
+import {
+  cachedEditFilterDeps,
+  EditFilterDeps,
+  editKind,
+  editTarget,
+  findRepoRoot,
+  inDotnetProject,
+  isInside,
+  safeReaddir,
+  underDotnetProject,
+} from "./editKinds";
 
 export { findRepoRoot, inDotnetProject, isInside, underDotnetProject };
 
@@ -171,7 +181,7 @@ function quoteForShell(a: string): string {
 // ---------------------------------------------------------------------------
 
 export const NO_MAP_NOTE =
-  "impact: this checkout has no impact map yet, so C# edits are not being tested. Call the impact_run tool once" +
+  "impact: this checkout has no impact map yet, so edits are not being tested. Call the impact_run tool once" +
   " (the user can type /impact) to build it: about a solution build plus test discovery. Later edits are then" +
   " tested automatically.";
 
@@ -296,11 +306,17 @@ export class PiImpactSession {
   private queues = new Map<string, Promise<unknown>>();
   private noMapNoted = false;
   private missingCliNoted = false;
-  private dotnetCache = new Map<string, boolean>();
+  /** Project lookups cached per directory for the session, as before. */
+  private readonly filterDeps: EditFilterDeps;
   private readonly env: NodeJS.ProcessEnv;
 
   constructor(private readonly deps: PiImpactDeps) {
     this.env = deps.env ?? process.env;
+    this.filterDeps = cachedEditFilterDeps({
+      repoRootOf: deps.repoRootOf,
+      underProject: deps.isDotnet,
+      inProject: deps.inProject,
+    });
   }
 
   /** Record a finished tool call; cheap and synchronous. Returns whether it was queued. */
@@ -308,25 +324,13 @@ export class PiImpactSession {
     if (isError) return false;
     const file = editedPath(toolName, input, cwd);
     if (!file || !isRelevantFile(file)) return false;
-    const root = (this.deps.repoRootOf ?? findRepoRoot)(file);
-    if (!root || !isInside(file, root)) return false;
-    // Code (C#, MSBuild, solution files) under a .NET project or solution;
-    // project content (json, config, resx, razor, ...) only under a project
-    // file, the runner's own rule for it, so a package.json or a settings
-    // file elsewhere never starts a run or the no-map note. Build output,
-    // node_modules and dot directories never count (editKind).
-    const kind = editKind(file, root);
-    if (!kind) return false;
-    const key = `${kind}\0${root}\0${path.dirname(file)}`;
-    let dotnet = this.dotnetCache.get(key);
-    if (dotnet === undefined) {
-      dotnet =
-        kind === "code"
-          ? (this.deps.isDotnet ?? underDotnetProject)(file, root)
-          : (this.deps.inProject ?? inDotnetProject)(file, root);
-      this.dotnetCache.set(key, dotnet);
-    }
-    if (!dotnet) return false;
+    // The decision the Claude Code hook and the VS Code extension share
+    // (editKinds.ts editTarget): code under a .NET project or solution,
+    // project content only under a project file, never build output,
+    // node_modules or content in dot directories.
+    const target = editTarget(file, this.filterDeps);
+    if (!target) return false;
+    const root = target.root;
     let set = this.pending.get(root);
     if (!set) this.pending.set(root, (set = new Set()));
     set.add(file);
