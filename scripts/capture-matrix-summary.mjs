@@ -46,6 +46,7 @@ const label = (c) => {
   if (!c) return "not run";
   if (c.outcome === "narrowing") return c.detail ? `narrowing works (${c.detail})` : "narrowing works";
   if (c.outcome === "unsupported") return `unsupported, fell back: ${c.detail.split("\n")[0].slice(0, 120)}`;
+  if (c.outcome === "baseline-fails") return `fails without capture too (not a capture result): ${c.detail.split("\n")[0].slice(0, 120)}`;
   return `**FAILED**: ${c.detail.split("\n")[0].slice(0, 160)}`;
 };
 const lines = ["## File capture matrix", "", `| OS | framework/host | ${tfms.join(" | ")} |`, `|---|---|${tfms.map(() => "---").join("|")}|`];
@@ -54,5 +55,5 @@ for (const k of [...rows.keys()].sort()) {
   lines.push(`| ${k} | ${tfms.map((t) => label(row.get(t)).replace(/\|/g, "\\|")).join(" | ")} |`);
 }
 const count = (o) => cells.filter((c) => c.outcome === o).length;
-lines.push("", `${count("narrowing")} narrowing, ${count("unsupported")} unsupported (fell back), ${count("failed")} failed, of ${cells.length} cells.`);
+lines.push("", `${count("narrowing")} narrowing, ${count("unsupported")} unsupported (fell back), ${count("baseline-fails")} failing without capture too, ${count("failed")} failed, of ${cells.length} cells.`);
 console.log(lines.join("\n"));

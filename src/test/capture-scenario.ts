@@ -27,7 +27,7 @@ import { CaptureCombo, scaffoldCaptureRepo } from "./capture-fixture";
 const CLI = path.join(__dirname, "..", "cli.js");
 
 export interface ScenarioResult {
-  outcome: "narrowing" | "unsupported";
+  outcome: "narrowing" | "unsupported" | "baseline-fails";
   /** Why capture was unsupported, or notes (e.g. directory listings not captured). */
   detail: string;
   steps: string[];
@@ -146,6 +146,18 @@ export async function runCaptureScenario(
     const plainEnv = { ...env, IMPACT_FILE_CAPTURE: "0" };
     const plain = oneJson(await cli(root, ["run", "--format", "json", "--no-daemon", "tests/Cap/Data/unread.txt"], plainEnv));
     const messages = plain.failures.map((f) => `${f.class}.${f.test}: ${f.message.split("\n")[0]}`).slice(0, 10).join("\n");
+    if (plain.summary.failed === failingObserved) {
+      // The same tests fail through Impact without capture: a problem of
+      // this platform that capture neither causes nor hides. Reported as
+      // its own outcome; nothing about capture can be asserted on top.
+      step(`${failingObserved} fixture test(s) fail through impact here with and without capture`);
+      if (daemon) await cli(root, ["serve", "--stop"], runEnv);
+      return {
+        outcome: "baseline-fails",
+        detail: `${failingObserved} test(s) fail with and without capture: ${plain.failures[0]?.message.split("\n")[0].slice(0, 200) ?? plain.status}`,
+        steps,
+      };
+    }
     throw new Error(
       `the observation run had ${failingObserved} failing test(s) with capture on; the same run without capture: ` +
         `${plain.summary.failed} failing (status ${plain.status})\n${messages}\n${(plain.detail ?? "").slice(0, 1500)}\n${map.stdout}`

@@ -28,7 +28,8 @@ interface Cell {
   framework: string;
   host: string;
   tfm: string;
-  outcome: "narrowing" | "unsupported" | "failed";
+  /** baseline-fails: the fixture fails through Impact on this platform with capture off too (capture changed nothing). */
+  outcome: "narrowing" | "unsupported" | "baseline-fails" | "failed";
   detail: string;
   seconds: number;
 }
