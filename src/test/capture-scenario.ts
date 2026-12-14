@@ -68,7 +68,7 @@ function captureDump(cacheDir: string): string {
   for (const n of names.slice(0, 8)) {
     const lines = fs.readFileSync(path.join(dir, n), "utf8").split("\n");
     out.push(`${n}: ${lines.length} line(s)`);
-    out.push(...lines.filter((l) => /"k":"(h|p|fw|fail)"/.test(l)).slice(0, 6));
+    out.push(...lines.filter((l) => /"k":"(h|p|fw|fail|note)"/.test(l)).slice(0, 6));
     out.push(...lines.filter((l) => /rows|"k":"d"/.test(l)).slice(0, 6));
   }
   return out.join("\n").slice(0, 6000);

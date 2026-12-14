@@ -62,9 +62,46 @@ internal static class Patches
                 if (ps.Length != 1 || ps[0].ParameterType != typeof(string)) continue;
                 H.Patch(m, prefix: M(nameof(DirPrefix)));
                 dir = true;
+                dirMethod = m;
             }
         }
+        SelfTest(ref dir);
         return (open, dir);
+    }
+
+    static MethodInfo dirMethod;
+
+    /// <summary>
+    /// The patched process must behave exactly as before: read back a file
+    /// and list a folder written just now. A wrong file read throws (the
+    /// process is unsupported); a wrong listing removes the listing patch
+    /// (listings are then reported as not captured).
+    /// </summary>
+    static void SelfTest(ref bool dir)
+    {
+        var probe = Path.Combine(Path.GetTempPath(), $"impact-capture-probe-{Environment.ProcessId}-{Environment.TickCount64}");
+        try
+        {
+            Directory.CreateDirectory(probe);
+            var f = Path.Combine(probe, "probe.txt");
+            File.WriteAllText(f, "impact");
+            if (File.ReadAllText(f) != "impact") throw new InvalidOperationException("a patched file read returned other content");
+            if (dir)
+            {
+                string[] listed = null;
+                try { listed = Directory.GetFiles(probe); } catch { }
+                if (listed is not { Length: 1 } || Path.GetFileName(listed[0]) != "probe.txt")
+                {
+                    if (dirMethod != null) H.Unpatch(dirMethod, HarmonyPatchType.Prefix, H.Id);
+                    dir = false;
+                    Capture.Status("{\"k\":\"note\",\"m\":\"directory listing patch changed listings (" + (listed?.Length ?? -1) + " entries); removed\"}");
+                }
+            }
+        }
+        finally
+        {
+            try { Directory.Delete(probe, true); } catch { }
+        }
     }
 
     static void OpenPrefix(string __0) => Capture.OnOpen(__0, false);
