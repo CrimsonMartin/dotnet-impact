@@ -1,0 +1,43 @@
+# Temporary: reproduce the intermittent no-results run on macOS. Removed before merge.
+name: macos-chase
+on:
+  push:
+    branches: [fix/macos-no-results]
+jobs:
+  chase:
+    strategy:
+      fail-fast: false
+      matrix:
+        n: [1, 2]
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            8.0.x
+            9.0.x
+            10.0.x
+            11.0.x
+      - run: npm run compile
+      - name: Loop the vstest cells
+        shell: bash
+        run: |
+          fails=0
+          for i in 1 2 3 4 5; do
+            echo "::group::iteration $i"
+            dotnet build-server shutdown >/dev/null 2>&1 || true
+            pkill -f VBCSCompiler || true; pkill -f MSBuild || true
+            IMPACT_CAPTURE_MATRIX=all IMPACT_CAPTURE_TFMS=net8.0,net9.0 IMPACT_CAPTURE_MATRIX_OUT="$RUNNER_TEMP/cm-$i.json" \
+              node scripts/run-tests.mjs out/test/capture-matrix.test.js > "$RUNNER_TEMP/log-$i.txt" 2>&1 || fails=$((fails+1))
+            echo "::endgroup::"
+            grep -E "^FAILED|: failed \(" "$RUNNER_TEMP/log-$i.txt" | cut -c1-4000 || true
+            grep -A30 "stderr of the last run" "$RUNNER_TEMP/log-$i.txt" | head -60 || true
+          done
+          echo "iterations with a failure: $fails"
