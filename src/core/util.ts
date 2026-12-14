@@ -1,13 +1,69 @@
-import { execFile } from "child_process";
+import { execFile, execFileSync } from "child_process";
 import * as crypto from "crypto";
 import * as fs from "fs";
 import * as os from "os";
 import * as path from "path";
+import { descendants } from "./serve/procTree";
 
 export interface ExecResult {
   code: number;
   stdout: string;
   stderr: string;
+  /**
+   * The command ran past `timeoutMs` and was killed with its process tree.
+   * `code` is then never 0: a `dotnet test` killed on a timeout exits 0
+   * (it handles SIGTERM) without having reported a single result.
+   */
+  timedOut?: boolean;
+}
+
+/** Default limit of one test invocation (dotnet test, an MTP app, a warm-session run). */
+export const DEFAULT_TEST_TIMEOUT_MS = 10 * 60 * 1000;
+
+/**
+ * How long one test invocation may run before it is killed and the run is
+ * reported not-verified/timeout: IMPACT_TEST_TIMEOUT (seconds), else 10 min.
+ * Read on every call, so a host (and the test suite) can change it.
+ */
+export function testRunTimeoutMs(): number {
+  const s = Number(process.env.IMPACT_TEST_TIMEOUT);
+  return Number.isFinite(s) && s > 0 ? Math.round(s * 1000) : DEFAULT_TEST_TIMEOUT_MS;
+}
+
+/** "600 s" / "1.5 s": how a timeout reads in report details. */
+export function formatSeconds(ms: number): string {
+  const s = ms / 1000;
+  return `${Number.isInteger(s) ? s : s.toFixed(1)} s`;
+}
+
+/**
+ * Kill `pid` and everything below it. execFile's own timeout signals only
+ * the direct child: `dotnet test` then exits while vstest.console and the
+ * testhost running the hung test reparent to init and keep going.
+ */
+function killTree(pid: number | undefined): void {
+  if (pid === undefined) return;
+  if (process.platform === "win32") {
+    try {
+      execFileSync("taskkill", ["/PID", String(pid), "/T", "/F"], { windowsHide: true, stdio: "ignore", timeout: 15_000 });
+    } catch {
+      /* already gone */
+    }
+    return;
+  }
+  // Collected before the first kill: a dead parent's children reparent.
+  for (const p of descendants(pid).reverse()) {
+    try {
+      process.kill(p.pid, "SIGKILL");
+    } catch {
+      /* gone */
+    }
+  }
+  try {
+    process.kill(pid, "SIGKILL");
+  } catch {
+    /* gone */
+  }
 }
 
 let dotnetOverride: string | undefined;
@@ -85,14 +141,25 @@ export function exec(
     }
   }
   return new Promise((resolve) => {
-    execFile(
+    let timedOut = false;
+    let timer: NodeJS.Timeout | undefined;
+    const child = execFile(
       cmd,
       args,
-      { cwd, env, timeout: timeoutMs, maxBuffer: 64 * 1024 * 1024, windowsHide: true, signal },
+      { cwd, env, maxBuffer: 64 * 1024 * 1024, windowsHide: true, signal },
       (err, stdout, stderr) => {
+        if (timer) clearTimeout(timer);
         const e = err as (NodeJS.ErrnoException & { code?: number | string }) | null;
-        const code = typeof e?.code === "number" ? e.code : e ? 1 : 0;
+        let code = typeof e?.code === "number" ? e.code : e ? 1 : 0;
         let errText = stderr ?? "";
+        if (timedOut && !signal?.aborted) {
+          if (code === 0) code = 124;
+          errText +=
+            `${errText && !errText.endsWith("\n") ? "\n" : ""}impact: \`${path.basename(cmd)} ${args[0] ?? ""}\` ` +
+            `ran longer than ${formatSeconds(timeoutMs)} and was killed\n`;
+          resolve({ code, stdout: stdout ?? "", stderr: errText, timedOut: true });
+          return;
+        }
         if (e?.code === "ABORT_ERR" || signal?.aborted) {
           errText = "cancelled";
         } else if (e?.code === "ENOENT") {
@@ -104,6 +171,23 @@ export function exec(
         resolve({ code, stdout: stdout ?? "", stderr: errText });
       }
     );
+    let exited = false;
+    child.once("exit", () => (exited = true));
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => {
+        // The callback waits for stdout/stderr to close: a process that
+        // exited but left a background child holding them (`dotnet-coverage
+        // collect --background`) would keep it waiting for good. Close them,
+        // as execFile's own timeout does; only a process still running when
+        // the limit hit counts as timed out.
+        if (!exited) {
+          timedOut = true;
+          killTree(child.pid);
+        }
+        child.stdout?.destroy();
+        child.stderr?.destroy();
+      }, timeoutMs);
+    }
   });
 }
 

@@ -6,9 +6,9 @@ import { cliChangeSet } from "./changeset";
 import { locateClasses, locateMethod, stripNesting } from "./locate";
 import { waitForShadowLock } from "./lock";
 import { fallbackDetail, testProjects } from "./projects";
-import type { AffectedSet, DiagnosticsEvent, RunResult, Runner } from "./runner";
+import type { AffectedSet, DiagnosticsEvent, RunGap, RunResult, Runner } from "./runner";
 import { seedDisabledByEnv } from "./siblings";
-import { failureLocation, TestOutcome } from "./trx";
+import { classesWithoutResults, failureLocation, TestOutcome } from "./trx";
 import { cacheDirFor, git, locateDotnet, toRepoRelative } from "./util";
 
 /**
@@ -32,6 +32,7 @@ export type NotVerifiedReason =
   | "no-map"
   | "lock-busy"
   | "timeout"
+  | "no-results"
   | "interrupted"
   | "cancelled"
   | "dotnet-missing"
@@ -743,6 +744,79 @@ async function executeRunInner(runner: Runner, opts: ExecuteRunOptions, given?: 
   }
 }
 
+/** What decides a finished run's status (reportFrom; unit-tested on its own). */
+export interface RunVerdictInput {
+  ok: boolean;
+  outcomes: TestOutcome[];
+  /** Mapped classes the run selected; each needs at least one result. */
+  ranClasses: string[];
+  gaps?: RunGap[];
+  output: string;
+  buildErrors: number;
+  aborted?: NotVerifiedReason;
+}
+
+export interface RunVerdict {
+  status: Exclude<RunStatus, "nothing-affected">;
+  reason?: NotVerifiedReason;
+  detail?: string;
+}
+
+function listed(items: string[], max = 5): string {
+  return items.slice(0, max).join(", ") + (items.length > max ? `, … (${items.length} in all)` : "");
+}
+
+/**
+ * The status of a run that selected tests. `passed` needs positive
+ * evidence: a result for every selected class, and every invocation (whole
+ * projects included) finished within its time limit having reported. A
+ * failure that did come back still makes the run `failed`, even when other
+ * parts timed out: the code is broken either way.
+ */
+export function runVerdict(r: RunVerdictInput): RunVerdict {
+  if (r.aborted) return { status: "not-verified", reason: r.aborted, detail: abortDetail(r.aborted) };
+  const failed = r.outcomes.filter((o) => !o.passed && !o.skipped).length;
+  const buildSkips = r.outcomes.some((o) => o.skipped && o.message === "build failed");
+  const gaps = r.gaps ?? [];
+  const timeouts = gaps.filter((g) => g.kind === "timeout");
+  const silent = gaps.filter((g) => g.kind === "no-results");
+  const missing = classesWithoutResults(r.ranClasses, r.outcomes);
+  const unverified = [
+    ...timeouts.map((g) => g.detail),
+    ...silent.map((g) => g.detail),
+    ...(missing.length > 0 ? [`no test results for ${missing.length} selected class(es): ${listed(missing)}`] : []),
+  ];
+  if (r.buildErrors > 0 || (buildSkips && !r.ok)) return { status: "build-failed" };
+  if (failed > 0) {
+    return unverified.length > 0
+      ? { status: "failed", detail: truncateMessage(`also not verified: ${unverified.join("; ")}`, 2000) }
+      : { status: "failed" };
+  }
+  if (timeouts.length > 0) {
+    return { status: "not-verified", reason: "timeout", detail: truncateMessage(unverified.join("; "), 2000) };
+  }
+  if (!r.ok) {
+    // Nonzero exit with no failing test and no build error: a crashed test
+    // host or a run that produced no results. The code may be broken.
+    return {
+      status: "failed",
+      detail: truncateMessage(r.output.trim().split(/\r?\n/).slice(-20).join("\n"), 2000) || "test run failed",
+    };
+  }
+  if (unverified.length > 0) {
+    return {
+      status: "not-verified",
+      reason: "no-results",
+      detail: truncateMessage(
+        `${unverified.join("; ")}. The tests may not have run (a test host that died or was killed, ` +
+          "a class renamed since the impact map was built: `impact build-map --refresh`)",
+        2000
+      ),
+    };
+  }
+  return { status: "passed" };
+}
+
 function reportFrom(
   runner: Runner,
   result: RunResult,
@@ -753,7 +827,6 @@ function reportFrom(
 ): RunReport {
   const failed = result.outcomes.filter((o) => !o.passed && !o.skipped);
   const skipped = result.outcomes.filter((o) => o.skipped);
-  const buildSkips = skipped.some((o) => o.message === "build failed");
   // Deterministic order: test frameworks report in completion order, which
   // differs run to run (and between dotnet test and warm sessions), and the
   // report must be identical for the same result (impact serve, docs/serve.md).
@@ -776,23 +849,18 @@ function reportFrom(
     changedFiles,
     fastPath: extra.fastPath,
   };
-  if (extra.aborted) {
-    return { ...r, status: "not-verified", reason: extra.aborted, detail: abortDetail(extra.aborted) };
-  }
-  if (buildErrors.length > 0 || (buildSkips && !result.ok)) {
-    r.status = "build-failed";
-  } else if (failed.length > 0) {
-    r.status = "failed";
-  } else if (!result.ok) {
-    // Nonzero exit with no failing test and no build error: a crashed test
-    // host or a run that produced no results. The code may be broken.
-    r.status = "failed";
-    r.detail = truncateMessage(result.output.trim().split(/\r?\n/).slice(-20).join("\n"), 2000) || "test run failed";
-  } else {
-    r.status = "passed";
-  }
+  const verdict = runVerdict({
+    ok: result.ok,
+    outcomes: result.outcomes,
+    ranClasses: result.ranClasses,
+    gaps: result.gaps,
+    output: result.output,
+    buildErrors: buildErrors.length,
+    aborted: extra.aborted,
+  });
+  const out: RunReport = { ...r, ...verdict };
   // Why whole projects ran (a shared MSBuild file changed), unless the
-  // detail already carries the tail of a failed test run.
-  if (extra.why && r.detail === undefined) r.detail = extra.why;
-  return r;
+  // detail already says something about the run.
+  if (extra.why && out.detail === undefined) out.detail = extra.why;
+  return out;
 }

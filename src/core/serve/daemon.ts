@@ -364,7 +364,7 @@ export class ServeDaemon {
       const incomplete =
         !report ||
         (report.status === "not-verified" &&
-          ["internal-error", "timeout", "interrupted", "cancelled"].includes(report.reason ?? ""));
+          ["internal-error", "timeout", "no-results", "interrupted", "cancelled"].includes(report.reason ?? ""));
       coherence?.finish(!incomplete && !job.abort.signal.aborted);
       runner?.staticMapper.dispose();
       if (this.activeRunner === runner) this.activeRunner = null;

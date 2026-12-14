@@ -6,6 +6,16 @@ import { mtpOutcomes, parseMtpRunOutput } from "../core/mtp";
 /*  parseMtpRunOutput — edge cases for the MTP exec fallback          */
 /* ------------------------------------------------------------------ */
 
+test("parseMtpRunOutput: coloured output (a CI service detected) parses like plain output", () => {
+  const esc = "\x1b";
+  const out =
+    `${esc}[31mfailed${esc}[m Ns.Cls.Breaks (12ms)\n  ${esc}[31mAssert failed${esc}[m\n` +
+    `${esc}[32mTest run summary: Failed!${esc}[m\n  total: 7\n  ${esc}[31mfailed: 1${esc}[m\n  succeeded: 6\n  skipped: 0\n`;
+  const r = parseMtpRunOutput(out);
+  assert.deepEqual(r.failed.map((f) => f.fqn), ["Ns.Cls.Breaks"]);
+  assert.deepEqual(r.counts, { total: 7, failed: 1, succeeded: 6, skipped: 0 });
+});
+
 test("parseMtpRunOutput: empty output", () => {
   const result = parseMtpRunOutput("");
   assert.equal(result.failed.length, 0);

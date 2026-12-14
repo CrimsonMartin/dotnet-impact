@@ -90,6 +90,22 @@ function fakeDotnet(): { exe: string; dir: string } {
       '  echo $! > "$FAKE_DOTNET_CHILD"',
       "  wait",
       "fi",
+      // A hung test: only `dotnet test` sleeps, with a child process.
+      'if [ "$1" = "test" ] && [ -n "$FAKE_DOTNET_TEST_SLEEP" ]; then',
+      '  sleep "$FAKE_DOTNET_TEST_SLEEP" &',
+      '  echo $! > "$FAKE_DOTNET_CHILD"',
+      "  wait",
+      "fi",
+      // `dotnet test` reports one passing ATests result in a TRX, as the real
+      // one would: a run without results is not a pass (FAKE_DOTNET_NO_TRX).
+      'if [ "$1" = "test" ] && [ -z "$FAKE_DOTNET_NO_TRX" ]; then',
+      '  prev=""; rd=""',
+      '  for a in "$@"; do if [ "$prev" = "--results-directory" ]; then rd="$a"; fi; prev="$a"; done',
+      '  if [ -n "$rd" ]; then',
+      '    mkdir -p "$rd"',
+      `    echo '<TestRun><Results><UnitTestResult testName="Lib.Tests.ATests.Works" testId="1" outcome="Passed" /></Results></TestRun>' > "$rd/fake.trx"`,
+      "  fi",
+      "fi",
       "exit 0",
       "",
     ].join("\n")
@@ -427,6 +443,57 @@ test("--timeout: aborts, kills the whole child tree, releases the lock, reports 
     });
     assert.equal(soft.code, 0, "without --strict a timeout warns and exits 0");
     assert.match(soft.stderr, /NOT VERIFIED \(timeout\)/);
+  } finally {
+    fs.rmSync(fake.dir, { recursive: true, force: true });
+    cleanup(root);
+  }
+});
+
+test("dotnet test exiting 0 without any results is not a pass: not-verified/no-results, exit 3 strict / 0 soft", { skip: !POSIX }, async () => {
+  const root = scaffold();
+  const fake = fakeDotnet();
+  try {
+    seedMap(root);
+    const env = { IMPACT_DOTNET: fake.exe, FAKE_DOTNET_NO_TRX: "1" };
+    const r = await cli(root, ["run", "--strict", "--format", "json", "src/Lib/A.cs"], env);
+    assert.equal(r.code, 3, r.stderr);
+    const j = oneJson(r);
+    assert.equal(j.status, "not-verified");
+    assert.equal(j.reason, "no-results");
+    assert.match(j.detail, /without writing any test results/);
+    assert.match(j.detail, /Lib\.Tests\.ATests/);
+    assert.deepEqual(j.summary.passed + j.summary.failed + j.summary.skipped, 0);
+    const soft = await cli(root, ["run", "src/Lib/A.cs"], env);
+    assert.equal(soft.code, 0, "without --strict a not-verified run warns and exits 0");
+    assert.match(soft.stderr, /NOT VERIFIED \(no-results\)/);
+    assert.equal(soft.stdout, "", "nothing on stdout: no pass line");
+  } finally {
+    fs.rmSync(fake.dir, { recursive: true, force: true });
+    cleanup(root);
+  }
+});
+
+test("a test run past IMPACT_TEST_TIMEOUT: killed with its children, not-verified/timeout naming the limit", { skip: !POSIX }, async () => {
+  const root = scaffold();
+  const fake = fakeDotnet();
+  const childFile = path.join(fake.dir, "child.pid");
+  try {
+    seedMap(root);
+    const r = await cli(root, ["run", "--strict", "--format", "json", "src/Lib/A.cs"], {
+      IMPACT_DOTNET: fake.exe,
+      IMPACT_TEST_TIMEOUT: "2",
+      FAKE_DOTNET_TEST_SLEEP: "300",
+      FAKE_DOTNET_CHILD: childFile,
+    });
+    assert.equal(r.code, 3, r.stderr);
+    const j = oneJson(r);
+    assert.equal(j.status, "not-verified");
+    assert.equal(j.reason, "timeout");
+    assert.match(j.detail, /dotnet test of tests\/T\/T\.csproj ran longer than the 2 s test-run timeout \(IMPACT_TEST_TIMEOUT\)/);
+    assert.ok(r.ms < 30_000, `the test-run timeout is honoured (took ${r.ms} ms)`);
+    const grandchild = Number(fs.readFileSync(childFile, "utf8"));
+    await waitFor(() => !alive(grandchild), 5000);
+    assert.equal(fs.existsSync(lockFile(root)), false, "lock released");
   } finally {
     fs.rmSync(fake.dir, { recursive: true, force: true });
     cleanup(root);

@@ -1,6 +1,6 @@
 import { classOf } from "./discover";
 import { TestOutcome } from "./trx";
-import { exec } from "./util";
+import { exec, testRunTimeoutMs } from "./util";
 
 /**
  * Microsoft.Testing.Platform support: the exec fallback surfaces.
@@ -50,7 +50,11 @@ export interface MtpRunParse {
  * platform's per-test failure records; the indented lines that follow are the
  * assertion message and stack.
  */
-export function parseMtpRunOutput(stdout: string): MtpRunParse {
+export function parseMtpRunOutput(output: string): MtpRunParse {
+  // The platform colours its console output when it detects a CI service
+  // (GITHUB_ACTIONS, TF_BUILD, ...) even with stdout piped: drop the escape
+  // sequences, or neither the failure lines nor the summary match.
+  const stdout = output.replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
   const lines = stdout.split(/\r?\n/);
   const failed: Array<{ fqn: string; message: string }> = [];
   for (let i = 0; i < lines.length; i++) {
@@ -123,7 +127,8 @@ export async function mtpRun(
   cwd: string,
   signal?: AbortSignal,
   /** Extra environment for the test app (the file-capture hook). */
-  env?: Record<string, string>
-): Promise<{ code: number; stdout: string; stderr: string }> {
-  return exec("dotnet", ["exec", dll], cwd, 10 * 60_000, signal, env);
+  env?: Record<string, string>,
+  timeoutMs = testRunTimeoutMs()
+): Promise<{ code: number; stdout: string; stderr: string; timedOut?: boolean }> {
+  return exec("dotnet", ["exec", dll], cwd, timeoutMs, signal, env);
 }
